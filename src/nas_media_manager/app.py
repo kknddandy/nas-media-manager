@@ -7,9 +7,8 @@ from __future__ import annotations
 import html as _html, json, os, shutil, sys, traceback
 from datetime import datetime
 from pathlib import Path
-from PySide6.QtCore import QThread, Qt, Signal, QSize
-from PySide6.QtGui import QFont
-from PySide6.QtGui import QPixmap, QIcon
+from PySide6.QtCore import QRect, QThread, Qt, Signal, QSize
+from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTreeWidget, QTreeWidgetItem, QLabel, QPushButton, QLineEdit, QDialog, QFormLayout,
     QMessageBox, QSplitter, QScrollArea, QFrame, QProgressBar, QStatusBar, QToolBar,
@@ -49,11 +48,88 @@ def fmt_duration(sec: float | None) -> str:
     h, rem = divmod(int(sec), 3600); m, s = divmod(rem, 60)
     return f"{h}h {m:02d}m" if h else f"{m}m {s:02d}s"
 
-def poster_icon(path: str, w=48, h=68):
+_PLACEHOLDER_CACHE: dict[tuple, QPixmap] = {}
+
+def _placeholder_pixmap(title: str, year: int | None, w: int, h: int) -> QPixmap:
+    """无海报时的占位图：按标题哈希着色的渐变 + 首字大字 + 片名/年份，尺寸恒定。"""
+    key = (title, year, w, h)
+    if key in _PLACEHOLDER_CACHE: return _PLACEHOLDER_CACHE[key]
+    pix = QPixmap(w, h); pix.fill(QColor("#141a24"))
+    p = QPainter(pix)
+    import zlib
+    hue = (zlib.crc32(title.encode("utf-8")) % 360) / 360.0
+    grad = QLinearGradient(0, 0, w, h)
+    grad.setColorAt(0.0, QColor.fromHsvF(hue, 0.45, 0.32))
+    grad.setColorAt(1.0, QColor.fromHsvF((hue + 0.08) % 1.0, 0.55, 0.14))
+    p.fillRect(pix.rect(), QBrush(grad))
+    # 胶片齿孔边框
+    p.setBrush(QColor(0, 0, 0, 90)); p.setPen(Qt.PenStyle.NoPen)
+    for yy in range(4, h - 4, 10): p.drawRect(2, yy, 3, 5); p.drawRect(w - 5, yy, 3, 5)
+    # 首字
+    first = title.strip()[:1] or "?"
+    f = QFont("", int(h * 0.34), QFont.Weight.Bold); p.setFont(f)
+    p.setPen(QColor(255, 255, 255, 150))
+    p.drawText(pix.rect().adjusted(8, 6, -8, -8), Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter, first)
+    # 片名（小字，底部，带暗色衬底防贴边裁切）
+    if w >= 120:
+        strip_h = max(28, int(h * 0.12))
+        p.fillRect(0, h - strip_h, w, strip_h, QColor(0, 0, 0, 110))
+        text = (title + (f"  ({year})" if year else ""))[:28]
+        size = max(11, int(h * 0.045))
+        while size > 8:
+            fnt = QFont("", size); p.setFont(fnt)
+            if __import__("PySide6.QtGui").QtGui.QFontMetrics(fnt).horizontalAdvance(text) <= w - 20: break
+            size -= 1
+        p.setPen(QColor(255, 255, 255, 225))
+        p.drawText(QRect(10, h - strip_h, w - 20, strip_h),
+                   Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter, text)
+    p.end()
+    _PLACEHOLDER_CACHE[key] = pix
+    return pix
+
+def poster_icon(path: str, title: str = "", year: int | None = None, w=48, h=68):
     if path and Path(path).is_file():
         pix = QPixmap(path)
         if not pix.isNull(): return QIcon(pix.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-    return QIcon()
+    return QIcon(_placeholder_pixmap(title or "?", year, w, h))
+
+def build_tags(it: MediaItem) -> list[str]:
+    """音视频标签，如 ['4K', 'x265', '10bit', 'HDR10', '7.1 TrueHD Atmos']。"""
+    tags: list[str] = []
+    def add(t): 
+        if t and t not in tags: tags.append(t)
+    # 分辨率
+    try:
+        h = int((it.resolution or "").split("×")[1])
+        add("4K" if h >= 2160 else "1080p" if h >= 1080 else "720p" if h >= 720 else f"{h}p")
+    except Exception:
+        import re as _re
+        m = _re.search(r"\b(2160p|1080p|720p|480p|4k|uhd)\b", it.path, _re.I)
+        if m: add("4K" if m.group(1).lower() in ("2160p", "4k", "uhd") else m.group(1).lower())
+    # 编码 / 位深
+    add({"hevc": "x265", "h264": "x264", "av1": "AV1", "vp9": "VP9", "mpeg2video": "MPEG-2"}.get((it.video_codec or "").lower(), ""))
+    if "10le" in (it.pix_fmt or "") or "10be" in (it.pix_fmt or "") or "10bit" in it.path.lower(): add("10bit")
+    # HDR
+    hdr = it.hdr or ""
+    if "Dolby Vision" in hdr: add("DV")
+    elif "HDR10+" in hdr: add("HDR10+")
+    elif "HDR10" in hdr: add("HDR10")
+    elif hdr: add("HDR")
+    # 音轨：声道 + 编码，如「5.1 DTS」「7.1 TrueHD Atmos」
+    import re as _re
+    has_atmos = bool(_re.search(r"\batmos\b", it.path, _re.I))
+    for a in it.audio[:2]:
+        layout = {"5.1": "5.1", "7.1": "7.1", "Stereo": "Stereo", "Mono": "Mono", "2.0": "2.0"}.get(a.get("layout") or a.get("channels") or "", "")
+        code = {"dts": "DTS", "truehd": "TrueHD", "eac3": "E-AC3", "ec3": "E-AC3", "ac3": "AC3",
+                "aac": "AAC", "flac": "FLAC", "pcm_s16le": "PCM", "pcm_s24le": "PCM"}.get((a.get("codec") or "").lower(), "")
+        tag = " ".join(x for x in (layout, code) if x)
+        if has_atmos and code in ("TrueHD", "DTS") and "Atmos" not in tag: tag = (tag + " Atmos").strip()
+        add(tag)
+    # 字幕语言
+    if any(s.get("dual") for s in it.external_subs): add("双语")
+    elif any(s.get("lang") in ("zh", "chs", "cht", "chi", "cn") for s in it.external_subs): add("中字")
+    if any(s.get("lang") in ("en", "eng") for s in it.external_subs): add("英字")
+    return tags
 
 # ---------- 后台任务 ----------
 class ScanWorker(QThread):
@@ -156,8 +232,36 @@ class SettingsDialog(QDialog):
         super().accept()
 
 # ---------- 主窗口 ----------
+class FlowLayout(__import__("PySide6.QtWidgets").QtWidgets.QLayout):
+    """简单流式布局：标签不够宽时自动换行。"""
+    def __init__(self, parent=None, spacing=8):
+        super().__init__(parent); self._items = []; self._spacing = spacing
+        if parent: self.setContentsMargins(0, 8, 0, 8)
+    def addItem(self, item): self._items.append(item)
+    def count(self): return len(self._items)
+    def itemAt(self, index): return self._items[index] if 0 <= index < len(self._items) else None
+    def takeAt(self, index):
+        it = self._items.pop(index) if 0 <= index < len(self._items) else None
+        return it
+    def expandingDirections(self): return __import__("PySide6.QtCore").QtCore.Qt.Orientations(0)
+    def hasHeightForWidth(self): return True
+    def heightForWidth(self, w): return self._do_layout(QRect(0, 0, w, 0), True)
+    def setGeometry(self, rect): super().setGeometry(rect); self._do_layout(rect, False)
+    def sizeHint(self): return QSize(self._do_layout(QRect(0, 0, 400, 0), True), 30)
+    def minimumSize(self): return QSize(0, 0)
+    def _do_layout(self, rect, test_only):
+        x, y, line_h = rect.x(), rect.y(), 0
+        for item in self._items:
+            hint = item.sizeHint()
+            if not test_only: item.setGeometry(QRect(x, y, hint.width(), hint.height()))
+            x += hint.width() + self._spacing
+            line_h = max(line_h, hint.height())
+            if x - self._spacing > rect.right() + 1:
+                x = rect.x(); y += line_h + self._spacing; line_h = hint.height()
+        return y + line_h - rect.y()
+
 class MainWindow(QMainWindow):
-    COLUMNS = ["名称", "画质 / 编码", "音频", "大小", "评分", "字幕", "加入时间"]
+    COLUMNS = ["名称", "标签", "大小", "评分", "加入时间"]
     def __init__(self):
         super().__init__(); self.setWindowTitle("NAS 媒体库 — Kodi 管理"); self.resize(1500, 900)
         self.settings = load_settings(); self.db = LibraryDB(); self.items: list[MediaItem] = []
@@ -178,40 +282,65 @@ class MainWindow(QMainWindow):
         split = QSplitter(Qt.Orientation.Horizontal); self.setCentralWidget(split)
         self.tree = QTreeWidget(); self.tree.setHeaderLabels(self.COLUMNS)
         self.tree.header().setSectionResizeMode(0, __import__("PySide6.QtWidgets").QtWidgets.QHeaderView.Stretch)
-        self.tree.header().setSectionResizeMode(2, __import__("PySide6.QtWidgets").QtWidgets.QHeaderView.ResizeToContents)
+        for col, width in ((1, 260), (2, 90), (3, 85), (4, 110)):
+            self.tree.header().setSectionResizeMode(col, __import__("PySide6.QtWidgets").QtWidgets.QHeaderView.Fixed)
+            self.tree.setColumnWidth(col, width)
         self.tree.setIconSize(QSize(48, 68))
+        self.tree.setUniformRowHeights(True)  # 所有行强制等高，不再因图标缺失塌陷
         self.tree.itemClicked.connect(self._on_select); self.tree.itemSelectionChanged.connect(self._on_select)
         self.tree.setAlternatingRowColors(True); split.addWidget(self.tree)
         self.detail = QWidget(); self.detail_layout = QVBoxLayout(self.detail)
         self.detail_layout.addWidget(QLabel("← 选择左侧媒体查看详情"), alignment=Qt.AlignmentFlag.AlignCenter)
-        split.addWidget(self.detail); split.setStretchFactor(0, 3); split.setStretchFactor(1, 2)
+        scroll = QScrollArea(); scroll.setWidget(self.detail); scroll.setWidgetResizable(True)
+        split.addWidget(scroll); split.setStretchFactor(0, 3); split.setStretchFactor(1, 2)
 
     def _apply_style(self):
         self.setStyleSheet("""
-            QMainWindow, QWidget { background: #12161f; color: #e6e9f0; font-family: 'Noto Sans CJK SC', sans-serif; font-size: 13px; }
-            QToolBar { background: #1a2030; border-bottom: 1px solid #2a3348; spacing: 8px; padding: 6px; }
-            QToolButton { background: #232c42; color: #e6e9f0; border: 1px solid #33405e; border-radius: 6px; padding: 6px 12px; }
-            QToolButton:hover { background: #2e3a58; }
-            QTreeWidget { background: #171d2b; alternate-background-color: #1a2133; border: 1px solid #2a3348; border-radius: 8px; }
-            QHeaderView::section { background: #232c42; color: #aeb9d0; border: none; padding: 6px; }
-            QLineEdit { background: #1a2030; border: 1px solid #33405e; border-radius: 6px; padding: 6px 10px; }
-            QLabel#posterTitle { font-size: 20px; font-weight: bold; }
-            QLabel#meta { color: #aeb9d0; }
+            QMainWindow, QWidget { background: #0e1118; color: #e8ebf2; font-family: 'Noto Sans CJK SC', sans-serif; font-size: 13px; }
+            QToolBar { background: #161c29; border: none; border-bottom: 1px solid #232c3f; spacing: 10px; padding: 8px 12px; }
+            QToolButton { background: #1e2637; color: #dfe5f0; border: 1px solid #2c3852; border-radius: 8px; padding: 7px 14px; font-weight: 500; }
+            QToolButton:hover { background: #2a3650; border-color: #e8a13a; color: #ffffff; }
+            QToolButton:pressed { background: #e8a13a; color: #14100a; }
+            QTreeWidget { background: #121722; alternate-background-color: #141a28; border: 1px solid #232c3f; border-radius: 10px; padding: 4px; outline: none; }
+            QTreeWidget::item { padding: 2px 6px; }
+            QTreeWidget::item:selected { background: #e8a13a; color: #14100a; }
+            QTreeWidget::item:selected:!active { background: #6b541f; color: #f5e9d0; }
+            QTreeWidget::item:hover { background: #1d2637; }
+            QTreeWidget::branch { background: transparent; }
+            QScrollBar:vertical { background: #121722; width: 10px; border: none; margin: 0; }
+            QScrollBar::handle:vertical { background: #2c3852; border-radius: 5px; min-height: 30px; }
+            QScrollBar::handle:vertical:hover { background: #e8a13a; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; border: none; background: transparent; }
+            QScrollBar:horizontal { background: #121722; height: 10px; border: none; }
+            QScrollBar::handle:horizontal { background: #2c3852; border-radius: 5px; min-width: 30px; }
+            QHeaderView::section { background: #1a2233; color: #93a2bd; border: none; border-bottom: 1px solid #232c3f; padding: 8px 10px; font-size: 12px; font-weight: 600; letter-spacing: 0.3px; }
+            QLineEdit { background: #1a2233; border: 1px solid #2c3852; border-radius: 8px; padding: 7px 12px; min-width: 260px; }
+            QLineEdit:focus { border-color: #e8a13a; }
+            QStatusBar { background: #161c29; color: #93a2bd; border-top: 1px solid #232c3f; }
+            QProgressBar { border: 1px solid #2c3852; border-radius: 4px; background: #1a2233; min-height: 8px; max-height: 8px; }
+            QProgressBar::chunk { background: #e8a13a; }
+            QLabel#posterTitle { font-size: 22px; font-weight: 700; color: #ffffff; }
+            QLabel#meta { color: #93a2bd; font-size: 13px; }
+            QLabel#infoKey { color: #7e8da8; font-size: 12px; }
+            QLabel#infoValue { color: #e8ebf2; }
+            QLabel#chip { background: #1e2637; border: 1px solid #33405e; border-radius: 11px; padding: 4px 12px; color: #e8ebf2; font-size: 12px; font-weight: 500; }
+            QLabel#posterFrame { border: 1px solid #2c3852; border-radius: 10px; background: #121722; padding: 4px; }
+            QLabel#overview { color: #b9c2d4; line-height: 150%; }
+            QScrollArea { border: none; background: transparent; }
+            QCheckBox { spacing: 8px; }
         """)
 
     # ---- 树构建 ----
     def _leaf(self, it: MediaItem) -> QTreeWidgetItem:
         row = QTreeWidgetItem([it.display_title,
-            f"{it.resolution or ''} {it.video_codec.upper() if it.video_codec else ''} {it.pix_fmt or ''} {it.hdr or ''}".strip(),
-            " / ".join(f"{a['codec'].upper() if a.get('codec') else ''} {a.get('channels','')} {a.get('language','')}".strip() for a in it.audio[:2]) or "—",
+            " · ".join(build_tags(it)[:5]) or "—",
             fmt_size(it.size), f"★ {it.imdb_rating:.1f}" if it.imdb_rating else (f"RT {it.rt_score}%" if it.rt_score else "—"),
-            "双语" if any(s.get("dual") for s in it.external_subs) else (f"{len(it.external_subs)} 个" if it.external_subs else "无"),
             it.added[:10] if it.added else "—"])
-        row.setData(0, Qt.ItemDataRole.UserRole, it); row.setIcon(0, poster_icon(it.poster))
+        row.setData(0, Qt.ItemDataRole.UserRole, it); row.setIcon(0, poster_icon(it.poster, it.display_title, it.year, 48, 68))
         return row
 
-    def _group(self, parent, name, poster=""):
-        it = QTreeWidgetItem([name]); it.setIcon(0, poster_icon(poster))
+    def _group(self, parent, name, poster="", year=None):
+        it = QTreeWidgetItem([name]); it.setIcon(0, poster_icon(poster, name, year, 48, 68))
         it.setFont(0, QFont("", 13, QFont.Weight.Bold))
         if isinstance(parent, QTreeWidget):
             parent.addTopLevelItem(it)
@@ -273,31 +402,47 @@ class MainWindow(QMainWindow):
         while self.detail_layout.count():
             w = self.detail_layout.takeAt(0).widget()
             if w: w.deleteLater()
+        self.detail_layout.setContentsMargins(20, 20, 20, 20)
+        self.detail_layout.setSpacing(10)
+        # 海报卡：有图用图，无图用占位图（尺寸恒定 240×360）
         if it.poster and Path(it.poster).is_file():
-            lbl = QLabel(); lbl.setPixmap(QPixmap(it.poster).scaled(300, 450, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter); self.detail_layout.addWidget(lbl)
+            pix = QPixmap(it.poster).scaled(240, 360, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        else:
+            pix = _placeholder_pixmap(it.display_title, it.year, 240, 360)
+        frame = QLabel(); frame.setPixmap(pix); frame.setObjectName("posterFrame")
+        frame.setAlignment(Qt.AlignmentFlag.AlignCenter); frame.setFixedSize(248, 368)
+        self.detail_layout.addWidget(frame, alignment=Qt.AlignmentFlag.AlignCenter)
         t = QLabel(f"{it.title_cn or it.title_en or '—'}")
         if it.title_cn and it.title_en: t.setText(f"{it.title_cn} · {it.title_en}")
-        t.setObjectName("posterTitle"); self.detail_layout.addWidget(t)
+        t.setObjectName("posterTitle"); t.setWordWrap(True); self.detail_layout.addWidget(t)
         meta = QLabel(f"{'剧集' if it.kind=='episode' else '电影'} · {it.year or '—'}"
                       f"{f' · S{it.season:02d}E{it.episode:02d}' if it.season and it.episode else ''}"
                       f" · {'★ ' + format(it.imdb_rating, '.1f') if it.imdb_rating else ''}"
                       f"{f' · RT {it.rt_score}%' if it.rt_score else ''}"
                       f"{' · 评分未知' if not it.imdb_rating and not it.rt_score else ''}"
                       f" · {fmt_duration(it.duration_sec)} · {fmt_size(it.size)}")
-        meta.setObjectName("meta"); self.detail_layout.addWidget(meta)
-        rows = [("视频", f"{it.video_codec} {it.video_profile} {it.resolution} {it.pix_fmt} {it.fps}fps {it.hdr}"),
-                ("音频", "\n".join(f"{a.get('codec')} {a.get('channels')} {a.get('language') or ''} {a.get('bitrate','')}".strip() for a in it.audio) or "—"),
-                ("文件", f"{Path(it.path).name}\n{it.path}"),
+        meta.setObjectName("meta"); meta.setWordWrap(True); self.detail_layout.addWidget(meta)
+        # 标签流：4K / x265 / 10bit / HDR10 / 7.1 TrueHD Atmos / 双语 …
+        flow = FlowLayout()
+        for tag in build_tags(it):
+            chip = QLabel(tag); chip.setObjectName("chip"); flow.addWidget(chip)
+        if flow.count(): self.detail_layout.addLayout(flow)
+        grid = __import__("PySide6.QtWidgets").QtWidgets.QGridLayout()
+        grid.setContentsMargins(0, 8, 0, 0); grid.setHorizontalSpacing(16); grid.setVerticalSpacing(10)
+        rows = [("文件", Path(it.path).name),
+                ("路径", it.path),
                 ("加入时间", it.added[:16].replace("T", " ") if it.added else "—"),
-                ("字幕", "\n".join(f"{s['label']} — {Path(s['path']).name}" for s in it.external_subs) or "无外部字幕"
-                            + (f"\n内嵌: {', '.join(s.get('language','?') for s in it.embedded_subs)}" if it.embedded_subs else "")),
+                ("字幕", " / ".join(s["label"] for s in it.external_subs) or "无外部字幕"
+                            + (f" · 内嵌 {', '.join(s.get('language','?') for s in it.embedded_subs)}" if it.embedded_subs else "")),
                 ("类型", ", ".join(it.genres) or "—")]
-        for k, val in rows:
-            lab = QLabel(f"{k}：\n{val}"); lab.setObjectName("meta"); lab.setWordWrap(True)
-            self.detail_layout.addWidget(lab)
+        for row, (k, val) in enumerate(rows):
+            key = QLabel(k); key.setObjectName("infoKey"); grid.addWidget(key, row, 0)
+            val_lbl = QLabel(val or "—"); val_lbl.setObjectName("infoValue"); val_lbl.setWordWrap(True)
+            grid.addWidget(val_lbl, row, 1)
+        self.detail_layout.addLayout(grid)
         if it.overview or it.nfo_plot:
-            p = QLabel(it.overview or it.nfo_plot); p.setObjectName("meta"); p.setWordWrap(True)
+            sep = QLabel("简介"); sep.setObjectName("infoKey"); self.detail_layout.addWidget(sep)
+            p = QLabel(it.overview or it.nfo_plot); p.setObjectName("overview"); p.setWordWrap(True)
             self.detail_layout.addWidget(p)
         self.detail_layout.addStretch()
 

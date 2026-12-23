@@ -12,7 +12,7 @@ MOVIE_HTML = '''<search-page-media-row release-year="2010" tomatometer-score="86
 def test_parse_movie_rows_and_year_pick():
     rows = parse_search_page(MOVIE_HTML)
     assert rows[0] == {"title": "Inception", "year": 2010, "score": 86,
-                       "url": "https://www.rottentomatoes.com/m/inception"}
+                       "url": "https://www.rottentomatoes.com/m/inception", "poster": ""}
     client = RottenTomatoesClient.__new__(RottenTomatoesClient)
     client.s = None  # 只测选择逻辑：monkeypatch search
     it = MediaItem(path="/x/Inception.2010.mkv", kind="movie", title_en="Inception", year=2010)
