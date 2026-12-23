@@ -415,12 +415,13 @@ class MainWindow(QMainWindow):
         t = QLabel(f"{it.title_cn or it.title_en or '—'}")
         if it.title_cn and it.title_en: t.setText(f"{it.title_cn} · {it.title_en}")
         t.setObjectName("posterTitle"); t.setWordWrap(True); self.detail_layout.addWidget(t)
-        meta = QLabel(f"{'剧集' if it.kind=='episode' else '电影'} · {it.year or '—'}"
-                      f"{f' · S{it.season:02d}E{it.episode:02d}' if it.season and it.episode else ''}"
-                      f" · {'★ ' + format(it.imdb_rating, '.1f') if it.imdb_rating else ''}"
-                      f"{f' · RT {it.rt_score}%' if it.rt_score else ''}"
-                      f"{' · 评分未知' if not it.imdb_rating and not it.rt_score else ''}"
-                      f" · {fmt_duration(it.duration_sec)} · {fmt_size(it.size)}")
+        parts = [f"{'剧集' if it.kind=='episode' else '电影'}", str(it.year or "—")]
+        if it.season and it.episode: parts.append(f"S{it.season:02d}E{it.episode:02d}")
+        if it.imdb_rating: parts.append("★ " + format(it.imdb_rating, ".1f"))
+        if it.rt_score: parts.append(f"RT {it.rt_score}%")
+        if not it.imdb_rating and not it.rt_score: parts.append("评分未知")
+        parts += [fmt_duration(it.duration_sec), fmt_size(it.size)]
+        meta = QLabel(" · ".join(parts))
         meta.setObjectName("meta"); meta.setWordWrap(True); self.detail_layout.addWidget(meta)
         # 标签流：4K / x265 / 10bit / HDR10 / 7.1 TrueHD Atmos / 双语 …
         flow = FlowLayout()
