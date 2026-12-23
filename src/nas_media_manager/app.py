@@ -58,7 +58,8 @@ def poster_icon(path: str, w=48, h=68):
 # ---------- 后台任务 ----------
 class ScanWorker(QThread):
     progress = Signal(int, str); finished = Signal(list)
-    def __init__(self, settings, db): super().__init__(); self.settings, self.db = settings, db
+    def __init__(self, settings, db): super().__init__(); self.settings, self.db = settings, db; self.cancelled = False
+    def request_cancel(self): self.cancelled = True
     def run(self):
         from concurrent.futures import ThreadPoolExecutor, as_completed
         jobs, cached_items, n = [], [], 0
@@ -85,21 +86,27 @@ class ScanWorker(QThread):
             path, kind, show, cn = args
             it = build_item(path, kind, show, cn); self.db.put(it); return it
         done = 0
-        with ThreadPoolExecutor(max_workers=4) as pool:  # ffprobe 是子进程，4 线程并行探测
+        pool = ThreadPoolExecutor(max_workers=4)  # ffprobe 是子进程，4 线程并行探测
+        try:
             for fut in as_completed([pool.submit(_build, j) for j in jobs]):
+                if self.cancelled: break
                 done += 1
                 try: items.append(fut.result())
                 except Exception: traceback.print_exc()
                 self.progress.emit(done + len(cached_items), f"ffprobe {done}/{len(jobs)}")
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         self.finished.emit(items)
 
 class EnrichWorker(QThread):
     progress = Signal(str); finished = Signal(int)
-    def __init__(self, settings, db, items): super().__init__(); self.settings, self.db, self.items = settings, db, items
+    def __init__(self, settings, db, items): super().__init__(); self.settings, self.db, self.items = settings, db, items; self.cancelled = False
+    def request_cancel(self): self.cancelled = True
     def run(self):
         en = MetadataEnricher(self.settings.get("tmdb_api_key", ""), self.settings.get("omdb_api_key", ""))
         done = 0
         for it in self.items:
+            if self.cancelled: break
             self.progress.emit(f"补全: {Path(it.path).name[:60]}")
             try: en.enrich(it); self.db.put_enriched(it); done += 1
             except Exception: traceback.print_exc()
@@ -107,7 +114,8 @@ class EnrichWorker(QThread):
 
 class SubtitleWorker(QThread):
     progress = Signal(str); finished = Signal(int, int)
-    def __init__(self, settings, items): super().__init__(); self.settings, self.items = settings, items
+    def __init__(self, settings, items): super().__init__(); self.settings, self.items = settings, items; self.cancelled = False
+    def request_cancel(self): self.cancelled = True
     def run(self):
         dl = SubtitleDownloader(self.settings.get("assrt_token", ""), log=self.progress.emit,
                                 verify=bool(self.settings.get("verify_subtitles", True)),
@@ -115,6 +123,7 @@ class SubtitleWorker(QThread):
                                 ai_fallback=bool(self.settings.get("ai_fallback", True)))
         ok = 0
         for it in self.items:
+            if self.cancelled: break
             self.progress.emit(f"字幕: {Path(it.path).name[:60]}")
             try:
                 self.progress.emit(f"  → {dl.download_for(it)}")
@@ -152,6 +161,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__(); self.setWindowTitle("NAS 媒体库 — Kodi 管理"); self.resize(1500, 900)
         self.settings = load_settings(); self.db = LibraryDB(); self.items: list[MediaItem] = []
+        self._workers: list[QThread] = []  # 在途后台任务：禁止销毁运行中的 QThread
         self._build_ui(); self._apply_style()
         self.statusBar().showMessage("就绪 — 点击「扫描」开始（首次会用 ffprobe 探测全部文件，结果存入缓存）")
 
@@ -297,10 +307,35 @@ class MainWindow(QMainWindow):
         if on: self.progress.setRange(0, 0)
         if msg: self.statusBar().showMessage(msg)
 
+    def _launch(self, worker: QThread) -> bool:
+        """单任务互斥：已有任务在跑时拒绝新任务（重赋 self.worker 会销毁运行中的线程）。"""
+        if any(w.isRunning() for w in self._workers):
+            self.statusBar().showMessage("已有任务正在运行，请等待完成"); return False
+        self._workers.append(worker)
+        def _done(*_args, _w=worker):
+            if _w in self._workers: self._workers.remove(_w)
+            _w.deleteLater()
+        worker.finished.connect(_done)
+        worker.start(); return True
+
+    def closeEvent(self, event):
+        if self._workers:
+            for w in list(self._workers):
+                w.request_cancel()
+            for w in list(self._workers):
+                w.wait(15000)
+            if any(w.isRunning() for w in self._workers):
+                event.ignore()
+                self.statusBar().showMessage("正在取消任务，请稍后再关闭…")
+                return
+        super().closeEvent(event)
+
     def do_scan(self):
-        self._busy(True, "正在扫描…"); self.worker = ScanWorker(self.settings, self.db)
+        if not self._launch(ScanWorker(self.settings, self.db)): return
+        self._busy(True, "正在扫描…")
+        self.worker = self._workers[-1]
         self.worker.progress.connect(lambda n, p: self.statusBar().showMessage(f"已扫描 {n} 个文件… {Path(p).name[:50]}"))
-        self.worker.finished.connect(self._on_scanned); self.worker.start()
+        self.worker.finished.connect(self._on_scanned)
 
     def _on_scanned(self, items):
         self.items = items; self._busy(False); self._rebuild_tree()
@@ -309,20 +344,22 @@ class MainWindow(QMainWindow):
     def do_enrich(self):
         sel = self._selected_items() or [i for i in self.items if not i.imdb_rating and not i.rt_score and not i.poster]
         if not sel: QMessageBox.information(self, "补全元数据", "无可补全项"); return
-        self._busy(True, "正在补全元数据…（免 Key：烂番茄评分）"); self.worker = EnrichWorker(self.settings, self.db, sel)
-        self.worker.progress.connect(lambda m: self.statusBar().showMessage(m))
-        self.worker.finished.connect(lambda n: (self._busy(False), self._rebuild_tree(), self._on_select(),
+        wkr = EnrichWorker(self.settings, self.db, sel)
+        if not self._launch(wkr): return
+        self._busy(True, "正在补全元数据…（免 Key：烂番茄评分）")
+        wkr.progress.connect(lambda m: self.statusBar().showMessage(m))
+        wkr.finished.connect(lambda n: (self._busy(False), self._rebuild_tree(), self._on_select(),
                                                 self.statusBar().showMessage(f"元数据补全完成：{n} 项")))
-        self.worker.start()
 
     def do_subtitles(self):
         sel = self._selected_items()
         if not sel: QMessageBox.information(self, "下载字幕", "请先在树中选择媒体（可多选、含分组）"); return
-        self._busy(True, "正在下载字幕…"); self.worker = SubtitleWorker(self.settings, sel)
-        self.worker.progress.connect(lambda m: self.statusBar().showMessage(m))
-        self.worker.finished.connect(lambda a, b: (self._busy(False), self._rebuild_tree(), self._on_select(),
+        wkr = SubtitleWorker(self.settings, sel)
+        if not self._launch(wkr): return
+        self._busy(True, "正在下载字幕…")
+        wkr.progress.connect(lambda m: self.statusBar().showMessage(m))
+        wkr.finished.connect(lambda a, b: (self._busy(False), self._rebuild_tree(), self._on_select(),
                                                    self.statusBar().showMessage(f"字幕任务完成：处理 {a} 项")))
-        self.worker.start()
 
     def do_delete(self):
         sel = self._selected_items()
