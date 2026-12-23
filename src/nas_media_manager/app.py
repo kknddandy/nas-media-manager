@@ -263,7 +263,7 @@ class FlowLayout(__import__("PySide6.QtWidgets").QtWidgets.QLayout):
         return y + line_h - rect.y()
 
 class MainWindow(QMainWindow):
-    COLUMNS = ["名称", "标签", "大小", "评分", "加入时间"]
+    COLUMNS = ["名称", "英文名", "标签", "大小", "评分", "加入时间"]
     def __init__(self):
         super().__init__(); self.setWindowTitle("NAS 媒体库 — Kodi 管理"); self.resize(1800, 1000)
         self.settings = load_settings(); self.db = LibraryDB(); self.items: list[MediaItem] = []
@@ -284,7 +284,7 @@ class MainWindow(QMainWindow):
         split = QSplitter(Qt.Orientation.Horizontal); self.setCentralWidget(split)
         self.tree = QTreeWidget(); self.tree.setHeaderLabels(self.COLUMNS)
         self.tree.header().setSectionResizeMode(0, __import__("PySide6.QtWidgets").QtWidgets.QHeaderView.Stretch)
-        for col, width in ((1, 460), (2, 110), (3, 110), (4, 130)):
+        for col, width in ((1, 260), (2, 240), (3, 380), (4, 100), (5, 100), (6, 120)):
             self.tree.header().setSectionResizeMode(col, __import__("PySide6.QtWidgets").QtWidgets.QHeaderView.Fixed)
             self.tree.setColumnWidth(col, width)
         self.tree.setIconSize(QSize(48, 68))
@@ -335,7 +335,8 @@ class MainWindow(QMainWindow):
 
     # ---- 树构建 ----
     def _leaf(self, it: MediaItem) -> QTreeWidgetItem:
-        row = QTreeWidgetItem([it.display_title,
+        row = QTreeWidgetItem([it.title_cn or it.title_en or "—",
+            it.title_en or "—",
             " · ".join(build_tags(it)[:5]) or "—",
             fmt_size(it.size), f"★ {it.imdb_rating:.1f}" if it.imdb_rating else (f"RT {it.rt_score}%" if it.rt_score else "—"),
             it.added[:10] if it.added else "—"])
