@@ -25,7 +25,8 @@ CONFIG_DIR = Path("~/.config/nas-media-manager").expanduser()
 TRASH_DIR = Path("~/.local/share/nas-media-manager/trash").expanduser()
 DEFAULT_SETTINGS = {"movies_root": "/mnt/NAS/Movies", "tv_root": "/mnt/NAS/TV Shows",
                     "tmdb_api_key": "", "omdb_api_key": "", "assrt_token": "",
-                    "verify_subtitles": True, "auto_shift": True, "ai_fallback": True}
+                    "verify_subtitles": True, "auto_shift": True, "ai_fallback": True,
+                    "auto_posters": True}
 
 def load_settings() -> dict:
     s = dict(DEFAULT_SETTINGS)
@@ -181,9 +182,9 @@ class EnrichWorker(QThread):
     def run(self):
         en = MetadataEnricher(self.settings.get("tmdb_api_key", ""), self.settings.get("omdb_api_key", ""))
         done = 0
-        for it in self.items:
+        for idx, it in enumerate(self.items, 1):
             if self.cancelled: break
-            self.progress.emit(f"补全: {Path(it.path).name[:60]}")
+            self.progress.emit(f"补全元数据 {idx}/{len(self.items)}: {Path(it.path).name[:50]}")
             try: en.enrich(it); self.db.put_enriched(it); done += 1
             except Exception: traceback.print_exc()
         self.finished.emit(done)
@@ -211,7 +212,8 @@ class SubtitleWorker(QThread):
 class SettingsDialog(QDialog):
     FIELDS = [("movies_root", "电影目录"), ("tv_root", "剧集目录"), ("tmdb_api_key", "TMDB API Key（可选）"),
               ("omdb_api_key", "OMDb API Key（可选）"), ("assrt_token", "assrt Token（2.assrt.net 注册后在用户面板查看；不填则仅用 zimuku.org）")]
-    BOOL_FIELDS = [("verify_subtitles", "下载后验证同步"), ("auto_shift", "偏移可信时自动校准"), ("ai_fallback", "正则搜不到时用 8099 本地 AI 换词")]
+    BOOL_FIELDS = [("verify_subtitles", "下载后验证同步"), ("auto_shift", "偏移可信时自动校准"),
+                   ("ai_fallback", "正则搜不到时用 8099 本地 AI 换词"), ("auto_posters", "扫描后自动下载缺失海报（烂番茄，免 Key）")]
     def __init__(self, parent, settings):
         super().__init__(parent); self.setWindowTitle("设置"); self.settings = dict(settings)
         form = QFormLayout(self); self.inputs = {}; self.checks = {}
@@ -263,7 +265,7 @@ class FlowLayout(__import__("PySide6.QtWidgets").QtWidgets.QLayout):
 class MainWindow(QMainWindow):
     COLUMNS = ["名称", "标签", "大小", "评分", "加入时间"]
     def __init__(self):
-        super().__init__(); self.setWindowTitle("NAS 媒体库 — Kodi 管理"); self.resize(1500, 900)
+        super().__init__(); self.setWindowTitle("NAS 媒体库 — Kodi 管理"); self.resize(1800, 1000)
         self.settings = load_settings(); self.db = LibraryDB(); self.items: list[MediaItem] = []
         self._workers: list[QThread] = []  # 在途后台任务：禁止销毁运行中的 QThread
         self._build_ui(); self._apply_style()
@@ -282,7 +284,7 @@ class MainWindow(QMainWindow):
         split = QSplitter(Qt.Orientation.Horizontal); self.setCentralWidget(split)
         self.tree = QTreeWidget(); self.tree.setHeaderLabels(self.COLUMNS)
         self.tree.header().setSectionResizeMode(0, __import__("PySide6.QtWidgets").QtWidgets.QHeaderView.Stretch)
-        for col, width in ((1, 260), (2, 90), (3, 85), (4, 110)):
+        for col, width in ((1, 460), (2, 110), (3, 110), (4, 130)):
             self.tree.header().setSectionResizeMode(col, __import__("PySide6.QtWidgets").QtWidgets.QHeaderView.Fixed)
             self.tree.setColumnWidth(col, width)
         self.tree.setIconSize(QSize(48, 68))
@@ -293,10 +295,11 @@ class MainWindow(QMainWindow):
         self.detail_layout.addWidget(QLabel("← 选择左侧媒体查看详情"), alignment=Qt.AlignmentFlag.AlignCenter)
         scroll = QScrollArea(); scroll.setWidget(self.detail); scroll.setWidgetResizable(True)
         split.addWidget(scroll); split.setStretchFactor(0, 3); split.setStretchFactor(1, 2)
+        split.setSizes([950, 550])
 
     def _apply_style(self):
         self.setStyleSheet("""
-            QMainWindow, QWidget { background: #0e1118; color: #e8ebf2; font-family: 'Noto Sans CJK SC', sans-serif; font-size: 13px; }
+            QMainWindow, QWidget { background: #0e1118; color: #e8ebf2; font-family: 'Noto Sans CJK SC', sans-serif; font-size: 20px; }
             QToolBar { background: #161c29; border: none; border-bottom: 1px solid #232c3f; spacing: 10px; padding: 8px 12px; }
             QToolButton { background: #1e2637; color: #dfe5f0; border: 1px solid #2c3852; border-radius: 8px; padding: 7px 14px; font-weight: 500; }
             QToolButton:hover { background: #2a3650; border-color: #e8a13a; color: #ffffff; }
@@ -313,17 +316,17 @@ class MainWindow(QMainWindow):
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; border: none; background: transparent; }
             QScrollBar:horizontal { background: #121722; height: 10px; border: none; }
             QScrollBar::handle:horizontal { background: #2c3852; border-radius: 5px; min-width: 30px; }
-            QHeaderView::section { background: #1a2233; color: #93a2bd; border: none; border-bottom: 1px solid #232c3f; padding: 8px 10px; font-size: 12px; font-weight: 600; letter-spacing: 0.3px; }
+            QHeaderView::section { background: #1a2233; color: #93a2bd; border: none; border-bottom: 1px solid #232c3f; padding: 8px 10px; font-size: 17px; font-weight: 600; letter-spacing: 0.3px; }
             QLineEdit { background: #1a2233; border: 1px solid #2c3852; border-radius: 8px; padding: 7px 12px; min-width: 260px; }
             QLineEdit:focus { border-color: #e8a13a; }
             QStatusBar { background: #161c29; color: #93a2bd; border-top: 1px solid #232c3f; }
             QProgressBar { border: 1px solid #2c3852; border-radius: 4px; background: #1a2233; min-height: 8px; max-height: 8px; }
             QProgressBar::chunk { background: #e8a13a; }
-            QLabel#posterTitle { font-size: 22px; font-weight: 700; color: #ffffff; }
-            QLabel#meta { color: #93a2bd; font-size: 13px; }
-            QLabel#infoKey { color: #7e8da8; font-size: 12px; }
-            QLabel#infoValue { color: #e8ebf2; }
-            QLabel#chip { background: #1e2637; border: 1px solid #33405e; border-radius: 11px; padding: 4px 12px; color: #e8ebf2; font-size: 12px; font-weight: 500; }
+            QLabel#posterTitle { font-size: 30px; font-weight: 700; color: #ffffff; }
+            QLabel#meta { color: #93a2bd; font-size: 19px; }
+            QLabel#infoKey { color: #7e8da8; font-size: 17px; }
+            QLabel#infoValue { color: #e8ebf2; font-size: 19px; }
+            QLabel#chip { background: #1e2637; border: 1px solid #33405e; border-radius: 14px; padding: 5px 14px; color: #e8ebf2; font-size: 17px; font-weight: 500; }
             QLabel#posterFrame { border: 1px solid #2c3852; border-radius: 10px; background: #121722; padding: 4px; }
             QLabel#overview { color: #b9c2d4; line-height: 150%; }
             QScrollArea { border: none; background: transparent; }
@@ -341,7 +344,7 @@ class MainWindow(QMainWindow):
 
     def _group(self, parent, name, poster="", year=None):
         it = QTreeWidgetItem([name]); it.setIcon(0, poster_icon(poster, name, year, 48, 68))
-        it.setFont(0, QFont("", 13, QFont.Weight.Bold))
+        it.setFont(0, QFont("", 19, QFont.Weight.Bold))
         if isinstance(parent, QTreeWidget):
             parent.addTopLevelItem(it)
         else:
@@ -495,16 +498,22 @@ class MainWindow(QMainWindow):
     def _on_scanned(self, items):
         self.items = items; self._busy(False); self._rebuild_tree()
         self.statusBar().showMessage(f"扫描完成：{len(items)} 个媒体文件")
+        if self.settings.get("auto_posters", True):
+            missing = [i for i in self.items if not i.poster]
+            if missing: self._start_enrich(missing, f"扫描完成，自动补全 {len(missing)} 个缺失海报/评分…")
+
+    def _start_enrich(self, sel: list, msg: str):
+        wkr = EnrichWorker(self.settings, self.db, sel)
+        if not self._launch(wkr): return
+        self._busy(True, msg)
+        wkr.progress.connect(lambda m: self.statusBar().showMessage(m))
+        wkr.finished.connect(lambda n: (self._busy(False), self._rebuild_tree(), self._on_select(),
+                                                self.statusBar().showMessage(f"元数据补全完成：{n} 项")))
 
     def do_enrich(self):
         sel = self._selected_items() or [i for i in self.items if not i.imdb_rating and not i.rt_score and not i.poster]
         if not sel: QMessageBox.information(self, "补全元数据", "无可补全项"); return
-        wkr = EnrichWorker(self.settings, self.db, sel)
-        if not self._launch(wkr): return
-        self._busy(True, "正在补全元数据…（免 Key：烂番茄评分）")
-        wkr.progress.connect(lambda m: self.statusBar().showMessage(m))
-        wkr.finished.connect(lambda n: (self._busy(False), self._rebuild_tree(), self._on_select(),
-                                                self.statusBar().showMessage(f"元数据补全完成：{n} 项")))
+        self._start_enrich(sel, "正在补全元数据…（免 Key：烂番茄评分 + 海报）")
 
     def do_subtitles(self):
         sel = self._selected_items()
