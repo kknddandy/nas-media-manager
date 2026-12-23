@@ -7,7 +7,9 @@ from __future__ import annotations
 import os, re
 from pathlib import Path
 from .assrt import AssrtClient
+from .match import candidate_match_score, extract_signature
 from .scanner import MediaItem
+from .verify import verify_and_adjust
 from .zimuku import ZimukuClient
 
 DUAL_RE = re.compile(r"(简体|繁体|中英|双语|chs?\s*[+&、]\s*eng?|eng?\s*[+&、]\s*chs?|chinese\s*&\s*english|dual)", re.I)
@@ -27,13 +29,21 @@ def candidate_score(c: dict) -> tuple[int, int]:
         return (1, 1)
     return (0, 0)
 
-def rank_candidates(candidates: list[dict]) -> list[dict]:
-    return sorted(candidates, key=lambda c: candidate_score(c), reverse=True)
+def rank_candidates(candidates: list[dict], item: MediaItem | None = None) -> list[dict]:
+    """先按语言档位（双语>中文>英文），档内按制作信息匹配分（来源/分辨率/编码/制作组…）。"""
+    sig = extract_signature(item) if item is not None else None
+    def key(c):
+        tier = candidate_score(c)[0]
+        match = candidate_match_score(c, sig)[0] if sig is not None else 0
+        return (tier, match)
+    return sorted(candidates, key=key, reverse=True)
 
 class SubtitleDownloader:
-    def __init__(self, assrt_token: str = "", zimuku_cookie_file: str | None = None, log=print):
+    def __init__(self, assrt_token: str = "", zimuku_cookie_file: str | None = None,
+                 log=print, verify: bool = True, auto_shift: bool = True, ai_fallback: bool = True):
         self.log = log
-        self.zimuku = ZimukuClient(cookie_file=zimuku_cookie_file or os.path.expanduser("~/.cache/nas-media-manager/zimuku_cookies.txt"), log=log)
+        self.verify_enabled, self.auto_shift = verify, auto_shift
+        self.zimuku = ZimukuClient(cookie_file=zimuku_cookie_file or os.path.expanduser("~/.cache/nas-media-manager/zimuku_cookies.txt"), log=log, ai_fallback=ai_fallback)
         self.assrt = AssrtClient(assrt_token, log=log)
 
     def _dest_name(self, video: Path, cand: dict) -> Path:
@@ -59,13 +69,26 @@ class SubtitleDownloader:
             except Exception as e: self.log(f"assrt 搜索失败: {e}")
         else:
             self.log("assrt 未配置 token（设置页填写），仅使用 zimuku")
-        for cand in rank_candidates(candidates):
+        for cand in rank_candidates(candidates, item):
             if candidate_score(cand)[0] == 0: continue
             dest = self._dest_name(video, cand)
             if dest.exists(): return f"已存在: {dest.name}"
             try:
                 saved = (self.zimuku.download if cand["provider"] == "zimuku" else self.assrt.download)(cand, dest)
                 self.log(f"  ✓ {video.name} → {saved.name} [{cand['provider']}] {cand.get('title','')[:60]}")
+                if self.verify_enabled:
+                    try:
+                        res = verify_and_adjust(item.path, saved, item.duration_sec, cand.get("lang", ""), auto_shift=self.auto_shift)
+                        mark = {"pass": "✓ 同步验证通过", "warn": "⚠ 同步验证存疑", "fail": "✗ 同步验证失败"}.get(res.status, "验证未知")
+                        self.log(f"    验证: {mark}（{res.cues} 条，偏移 {res.offset:+.0f}s，重叠率 {res.coverage:.0%}）" + (" — 已自动校准" if res.adjusted else ""))
+                        for note in res.notes: self.log(f"      · {note}")
+                        if res.status == "fail":
+                            self.log("    验证失败，删除该文件并尝试下一个候选…")
+                            try: saved.unlink()
+                            except OSError: pass
+                            continue
+                    except Exception as e:
+                        self.log(f"    验证异常（保留文件）: {e}")
                 return str(saved)
             except Exception as e:
                 self.log(f"  ✗ {cand.get('provider')} 下载失败: {e}，尝试下一个候选")

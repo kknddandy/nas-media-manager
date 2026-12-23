@@ -25,7 +25,8 @@ from nas_media_manager.subtitles import SubtitleDownloader
 CONFIG_DIR = Path("~/.config/nas-media-manager").expanduser()
 TRASH_DIR = Path("~/.local/share/nas-media-manager/trash").expanduser()
 DEFAULT_SETTINGS = {"movies_root": "/mnt/NAS/Movies", "tv_root": "/mnt/NAS/TV Shows",
-                    "tmdb_api_key": "", "omdb_api_key": "", "assrt_token": ""}
+                    "tmdb_api_key": "", "omdb_api_key": "", "assrt_token": "",
+                    "verify_subtitles": True, "auto_shift": True, "ai_fallback": True}
 
 def load_settings() -> dict:
     s = dict(DEFAULT_SETTINGS)
@@ -100,7 +101,10 @@ class SubtitleWorker(QThread):
     progress = Signal(str); finished = Signal(int, int)
     def __init__(self, settings, items): super().__init__(); self.settings, self.items = settings, items
     def run(self):
-        dl = SubtitleDownloader(self.settings.get("assrt_token", ""), log=self.progress.emit)
+        dl = SubtitleDownloader(self.settings.get("assrt_token", ""), log=self.progress.emit,
+                                verify=bool(self.settings.get("verify_subtitles", True)),
+                                auto_shift=bool(self.settings.get("auto_shift", True)),
+                                ai_fallback=bool(self.settings.get("ai_fallback", True)))
         ok = 0
         for it in self.items:
             self.progress.emit(f"字幕: {Path(it.path).name[:60]}")
@@ -114,18 +118,24 @@ class SubtitleWorker(QThread):
 class SettingsDialog(QDialog):
     FIELDS = [("movies_root", "电影目录"), ("tv_root", "剧集目录"), ("tmdb_api_key", "TMDB API Key（可选）"),
               ("omdb_api_key", "OMDb API Key（可选）"), ("assrt_token", "assrt Token（2.assrt.net 注册后在用户面板查看；不填则仅用 zimuku.org）")]
+    BOOL_FIELDS = [("verify_subtitles", "下载后验证同步"), ("auto_shift", "偏移可信时自动校准"), ("ai_fallback", "正则搜不到时用 8099 本地 AI 换词")]
     def __init__(self, parent, settings):
         super().__init__(parent); self.setWindowTitle("设置"); self.settings = dict(settings)
-        form = QFormLayout(self); self.inputs = {}
+        form = QFormLayout(self); self.inputs = {}; self.checks = {}
         for key, label in self.FIELDS:
             e = QLineEdit(self.settings.get(key, ""))
             if "password" in key: e.setEchoMode(QLineEdit.EchoMode.Password)
             self.inputs[key] = e; form.addRow(label, e)
+        for key, label in self.BOOL_FIELDS:
+            cb = __import__("PySide6.QtWidgets").QtWidgets.QCheckBox(label)
+            cb.setChecked(bool(self.settings.get(key, True)))
+            self.checks[key] = cb; form.addRow("", cb)
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(self.accept); btns.rejected.connect(self.reject)
         form.addRow(btns)
     def accept(self):
         for k, e in self.inputs.items(): self.settings[k] = e.text().strip()
+        for k, cb in self.checks.items(): self.settings[k] = cb.isChecked()
         super().accept()
 
 # ---------- 主窗口 ----------

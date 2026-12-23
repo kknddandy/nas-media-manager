@@ -46,13 +46,19 @@ class AssrtClient:
 
     def search(self, item: MediaItem) -> list[dict]:
         stem = Path(item.path).stem
-        d = self._api("sub/search", q=stem, cnt=15, no_muxer=1)
-        subs = (d.get("sub") or {}).get("subs") or []
-        if not subs:  # 兜底：按标题搜
-            d = self._api("sub/search", q=(item.title_en or item.show_name or ""), cnt=15)
-            subs = (d.get("sub") or {}).get("subs") or []
+        # 1) 忽略制作组/参数（no_muxer） 2) 精确发布名（含制作组） 3) 标题兜底
+        queries = [(stem, {"no_muxer": 1}), (stem, {}),
+                   (item.title_en or item.show_name or "", {})]
+        seen, subs = set(), []
+        for idx, (q, extra) in enumerate(queries):
+            if not q: continue
+            d = self._api("sub/search", q=q, cnt=15, **extra)
+            for sub in (d.get("sub") or {}).get("subs") or []:
+                if sub.get("id") not in seen:
+                    seen.add(sub.get("id")); subs.append(sub)
+            if idx == 1 and subs: break  # 两个发布名查询都跑过即可，不必再按标题搜
         out = []
-        for sub in subs[:6]:
+        for sub in subs[:8]:
             det = self._api("sub/detail", id=sub.get("id"))
             det_subs = (det.get("sub") or {}).get("subs") or []
             if not det_subs: continue
@@ -79,5 +85,6 @@ class AssrtClient:
         if filename.lower().endswith(SUB_EXTS):
             dest.write_bytes(r.content); return dest
         got = extract_best(r.content, filename)
-        if got: dest.write_bytes(got[0]); return dest
+        if got:
+            out = dest.with_suffix(got[1]); out.write_bytes(got[0]); return out
         raise ValueError("assrt 下载内容无法解包为字幕")

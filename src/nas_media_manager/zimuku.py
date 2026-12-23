@@ -64,9 +64,11 @@ def _to_hex(s: str) -> str: return "".join("%02x" % ord(c) for c in s)
 CN_NUM = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二', '十三', '十四', '十五']
 
 class ZimukuClient:
-    def __init__(self, base_url: str = "https://zimuku.org", cookie_file: str | Path | None = None, log=print):
+    def __init__(self, base_url: str = "https://zimuku.org", cookie_file: str | Path | None = None, log=print,
+                 ai_fallback: bool = True):
         self.base = base_url.rstrip("/")
         self.log = log
+        self.ai_fallback = ai_fallback
         self.cookie_file = Path(cookie_file).expanduser() if cookie_file else None
         self.s = requests.Session()
         self.s.headers.update({"User-Agent": "Mozilla/5.0 (compatible; MSIE 10.0; Windows NT 6.1; Trident/6.0)",
@@ -195,26 +197,67 @@ class ZimukuClient:
             if s_e in tr.a.text.upper() or s_e_cn in tr.a.text: hits.append(c)
         return hits or all_c
 
-    def search(self, item: MediaItem) -> list[dict]:
-        title = item.title_en or item.show_name or ""
-        if item.kind == "episode":
-            query = f"{title}.S{item.season:02d}" if item.season else title
-        else:
-            query = f"{title} {item.year}" if item.year else title
+    def _search_query(self, query: str) -> list[dict]:
         _, data = self._get(f"{self.base}/search?q={urllib.parse.quote(query)}")
-        if not data: return []
-        hits = self.parse_first_page(data, item)
-        if hits: return hits
+        return self.parse_first_page(data, self._last_item) if data else []
+
+    def _queries(self, item: MediaItem, sig) -> list[str]:
+        title = (item.show_name or item.title_en or "") if item.kind == "episode" else (item.title_en or item.show_name or "")
+        stem = Path(item.path).stem
+        if item.kind == "episode":
+            qs = []
+            if item.season: qs.append(f"{title}.S{item.season:02d}")
+            qs.append(stem)
+            if item.title_cn: qs.append(item.title_cn)
+            # 文件名 SxxExx 前缀清洗：去掉中文前缀与「中英字幕」等标记，留 11.22.63 这类标识
+            prefix = re.split(r"[Ss]\d{1,2}[Ee]\d{1,3}", stem, maxsplit=1)[0]
+            cleaned = re.sub(r"[\u4e00-\u9fff]+", " ", prefix)
+            cleaned = re.sub(r"\b(中英字幕|中字|双语|字幕)\b", " ", cleaned)
+            cleaned = re.sub(r"[^A-Za-z0-9. ]", " ", cleaned).strip()
+            if cleaned and cleaned not in qs: qs.append(cleaned)
+            return qs
+        qs = []
+        if item.year: qs.append(f"{title} {item.year}")
+        qs.append(stem)
+        extras = " ".join(sorted(sig.resolutions | sig.sources | sig.codecs))
+        if extras: qs.append(f"{title} {item.year or ''} {extras}".strip())
+        return qs
+
+    def search(self, item: MediaItem) -> list[dict]:
+        from .match import extract_signature
+        self._last_item = item
+        sig = extract_signature(item)
+        queries = self._queries(item, sig)
+        seen, out = set(), []
+        for q in queries:
+            for cand in self._search_query(q):
+                if cand["id"] in seen: continue
+                seen.add(cand["id"]); out.append(cand)
+            # 剧集首查询已命中精确集时不必再翻季页面（_search_query 已按 SxxExx 过滤）
+            if item.kind == "episode" and out and any(
+                f"S{item.season:02d}E{item.episode:02d}" in c["title"].upper() or f"第{item.season}季第{item.episode}集" in c["title"]
+                for c in out if item.season and item.episode):
+                break
+        if out: return out
+        if self.ai_fallback:  # 正则查询全空 → 本地 AI 换词重试（电影与剧集共用）
+            from .ai_query import suggest_queries
+            for q in suggest_queries(item, log=self.log):
+                if q not in queries:
+                    hits = self._search_query(q)
+                    if hits: return hits
         if item.kind != "episode": return []
-        # 未直接命中：进入匹配季的季页面
-        soup = BeautifulSoup(data, "html.parser")
-        want = CN_NUM[item.season - 1] if item.season and 1 <= item.season <= len(CN_NUM) else None
-        for s in soup.find_all("div", class_="item prel clearfix"):
-            if not want or f"第{want}季" not in (s.b.text if s.b else ""): continue
-            link = s.find("div", class_="title")
-            if not link or not link.a: continue
-            _, page = self._get(urllib.parse.urljoin(self.base, link.a["href"]))
-            if page: return self.parse_season_page(page, item)
+        # 未命中：逐个查询结果页找季条目，翻季页面找精确集
+        for q in queries:
+            _, data = self._get(f"{self.base}/search?q={urllib.parse.quote(q)}")
+            if not data: continue
+            soup = BeautifulSoup(data, "html.parser")
+            for s in soup.find_all("div", class_="item prel clearfix")[:3]:
+                link = s.find("div", class_="title")
+                if not link or not link.a: continue
+                _, page = self._get(urllib.parse.urljoin(self.base, link.a["href"]))
+                if page:
+                    hits = self.parse_season_page(page, item)
+                    if hits: return hits
         return []
 
     # ---- 下载 ----
@@ -241,7 +284,8 @@ class ZimukuClient:
                         dest.with_suffix(Path(filename).suffix.lower()).write_bytes(payload)
                         return dest.with_suffix(Path(filename).suffix.lower())
                     got = extract_best(payload, filename)
-                    if got: dest.write_bytes(got[0]); return dest
+                    if got:
+                        out = dest.with_suffix(got[1]); out.write_bytes(got[0]); return out
                 else:
                     last_err = f"{filename} 仅 {len(payload or b'')} 字节"
             except Exception as e: last_err = str(e)
