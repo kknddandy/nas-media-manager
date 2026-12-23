@@ -30,12 +30,12 @@ def candidate_score(c: dict) -> tuple[int, int]:
     return (0, 0)
 
 def rank_candidates(candidates: list[dict], item: MediaItem | None = None) -> list[dict]:
-    """先按语言档位（双语>中文>英文），档内按制作信息匹配分（来源/分辨率/编码/制作组…）。"""
+    """语言档位（双语>中文>英文）→ 字幕质量分（0–10，评价最优优先）→ 制作信息匹配分。"""
     sig = extract_signature(item) if item is not None else None
     def key(c):
         tier = candidate_score(c)[0]
-        match = candidate_match_score(c, sig)[0] if sig is not None else 0
-        return (tier, match)
+        return (tier, float(c.get("rating") or 0),
+                candidate_match_score(c, sig)[0] if sig is not None else 0)
     return sorted(candidates, key=key, reverse=True)
 
 class SubtitleDownloader:
@@ -75,7 +75,7 @@ class SubtitleDownloader:
             if dest.exists(): return f"已存在: {dest.name}"
             try:
                 saved = (self.zimuku.download if cand["provider"] == "zimuku" else self.assrt.download)(cand, dest)
-                self.log(f"  ✓ {video.name} → {saved.name} [{cand['provider']}] {cand.get('title','')[:60]}")
+                self.log(f"  ✓ {video.name} → {saved.name} [{cand['provider']}] 评分 {cand.get('rating', 0):g}/10 {cand.get('title','')[:60]}")
                 if self.verify_enabled:
                     try:
                         res = verify_and_adjust(item.path, saved, item.duration_sec, cand.get("lang", ""), auto_shift=self.auto_shift)

@@ -158,9 +158,21 @@ class ZimukuClient:
         except Exception: pass
         return langs
 
+    def _row_rating(self, tr) -> float:
+        """字幕质量分 0–10：优先取 title="字幕质量:X分"，否则由 allstarXX（0–50）换算。"""
+        el = tr.find("i", class_="rating-star")
+        if el:
+            m = re.search(r"字幕质量[:：]\s*(\d+(?:\.\d+)?)\s*分", el.get("title", ""))
+            if m: return float(m.group(1))
+            m = re.search(r"allstar(\d+)", " ".join(el.get("class", [])))
+            if m: return int(m.group(1)) / 5.0
+        return 0.0
+
     def _row_to_candidate(self, tr, mode: int) -> dict | None:
         if tr.a is None: return None
         if "还有" in tr.a.text or "/subs/" in tr.a.get("href", ""): return None  # 「还有 N 个字幕」聚合行，非字幕条目
+        if re.search(r"(?:\.sup(?![A-Za-z])|(?<![A-Za-z])SUP(?![A-Za-z]))", tr.a.text, re.I) and not re.search(r"\.(srt|ass|ssa|zip|rar|7z|tar)(?![A-Za-z])", tr.a.text, re.I):
+            return None  # 纯 SUP（PGS 图文）无法文本验证，跳过
         langs = self._langs_from_row(tr, mode)
         if any("双语" in l for l in langs): lang = "dual"
         elif any("简体" in l or "简" in l for l in langs): lang = "chi"
@@ -169,7 +181,7 @@ class ZimukuClient:
         else: lang = "chi"
         return {"provider": "zimuku", "id": urllib.parse.urljoin(self.base, tr.a["href"]),
                 "lang": lang, "title": tr.a.text.strip(), "release_name": tr.a.text.strip(),
-                "langs": langs}
+                "langs": langs, "rating": self._row_rating(tr)}
 
     def parse_first_page(self, html: bytes, item: MediaItem) -> list[dict]:
         soup = BeautifulSoup(html or b"", "html.parser")

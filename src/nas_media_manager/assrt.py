@@ -14,6 +14,14 @@ from .scanner import MediaItem
 
 API = "https://api.assrt.net/v1"
 
+def _norm_vote(vote_score) -> float:
+    """assrt vote_score 归一化到 0–10（文档示例见 0 与 50，量纲不确定，按区间换算）。"""
+    try: v = float(vote_score)
+    except Exception: return 0.0
+    if v <= 10: return v
+    if v <= 50: return v / 5.0
+    return min(10.0, v / 10.0)
+
 def lang_from_assrt(sub: dict) -> str:
     lang = sub.get("lang") or {}
     desc = str(lang.get("desc") or "")
@@ -66,7 +74,8 @@ class AssrtClient:
             out.append({"provider": "assrt", "id": ds.get("id"), "lang": lang_from_assrt(ds),
                         "title": ds.get("title") or ds.get("native_name") or "",
                         "release_name": ds.get("videoname") or "", "url": ds.get("url") or "",
-                        "filelist": ds.get("filelist") or [], "filename": ds.get("filename") or ""})
+                        "filelist": ds.get("filelist") or [], "filename": ds.get("filename") or "",
+                        "rating": _norm_vote(ds.get("vote_score"))})
         return out
 
     def download(self, cand: dict, dest: Path) -> Path:

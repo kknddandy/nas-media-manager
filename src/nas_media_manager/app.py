@@ -60,7 +60,8 @@ class ScanWorker(QThread):
     progress = Signal(int, str); finished = Signal(list)
     def __init__(self, settings, db): super().__init__(); self.settings, self.db = settings, db
     def run(self):
-        items, n = [], 0
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        jobs, cached_items, n = [], [], 0
         for kind, root in (("movie", self.settings["movies_root"]), ("episode", self.settings["tv_root"])):
             rp = Path(root)
             if not rp.is_dir(): continue
@@ -69,20 +70,27 @@ class ScanWorker(QThread):
                 for fn in sorted(filenames):
                     if Path(fn).suffix.lower() not in VIDEO_EXTS: continue
                     p = Path(dirpath) / fn; n += 1
-                    try:
-                        cached = self.db.get(str(p), p.stat().st_size, p.stat().st_mtime)
+                    try: cached = self.db.get(str(p), p.stat().st_size, p.stat().st_mtime)
                     except OSError: cached = None
                     if cached is not None:
-                        items.append(cached); continue
+                        cached_items.append(cached); continue
                     show, cn = "", None
                     if kind == "episode":
                         rel = p.relative_to(rp)
                         show = rel.parts[0] if len(rel.parts) > 1 else parse_title(p.stem, parse_year(p.stem))[0]
                         cn = extract_cn(rel.parts[0]) if len(rel.parts) > 1 else None
-                    try:
-                        it = build_item(str(p), kind, show, cn); self.db.put(it); items.append(it)
-                    except Exception: traceback.print_exc()
-                    self.progress.emit(n, str(p))
+                    jobs.append((str(p), kind, show, cn))
+        items = list(cached_items)
+        def _build(args):
+            path, kind, show, cn = args
+            it = build_item(path, kind, show, cn); self.db.put(it); return it
+        done = 0
+        with ThreadPoolExecutor(max_workers=4) as pool:  # ffprobe 是子进程，4 线程并行探测
+            for fut in as_completed([pool.submit(_build, j) for j in jobs]):
+                done += 1
+                try: items.append(fut.result())
+                except Exception: traceback.print_exc()
+                self.progress.emit(done + len(cached_items), f"ffprobe {done}/{len(jobs)}")
         self.finished.emit(items)
 
 class EnrichWorker(QThread):

@@ -53,3 +53,14 @@ def test_bmp_ocr_rejects_non_bmp():
     import pytest
     with pytest.raises(ValueError):
         BmpOcr("aGVsbG8=")
+
+RATED_HTML = """<html><table><tbody>
+<tr><td><i class="rating-star allstar30 tooltips" title="字幕质量:6分"></i></td><td><img alt="&nbsp;简体中文字幕&nbsp;English字幕&nbsp;双语字幕"></td><td><a href="/detail/5.html">Inception.2010.1080p.BluRay.x264-LOW</a></td></tr>
+<tr><td><i class="rating-star allstar50 tooltips" title="字幕质量:10分"></i></td><td><img alt="&nbsp;简体中文字幕&nbsp;English字幕&nbsp;双语字幕"></td><td><a href="/detail/6.html">Inception.2010.1080p.BluRay.x264-HIGH</a></td></tr>
+</tbody></table></html>""".encode()
+
+def test_zimuku_rating_parsed_and_ranked_first():
+    it = MediaItem(path="/x/Inception.2010.1080p.BluRay.x264.mkv", kind="movie", title_en="Inception", year=2010)
+    cands = _client().parse_first_page(RATED_HTML, it)
+    assert [c["rating"] for c in cands] == [6.0, 10.0]
+    assert rank_candidates(cands, it)[0]["id"].endswith("/detail/6.html")
