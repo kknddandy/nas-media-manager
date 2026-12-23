@@ -393,15 +393,24 @@ class MainWindow(QMainWindow):
         return out
 
     # ---- 详情 ----
+    def _clear_layout(self, layout):
+        """递归彻底清除布局：先清子布局，再删控件（只删 widget 会留下旧布局的幽灵文字）。"""
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+            elif item.layout():
+                self._clear_layout(item.layout())
+                item.layout().deleteLater()
+            # spacer 等直接丢弃
+
     def _on_select(self):
         sel = self.tree.selectedItems()
         if not sel: return
         v = sel[0].data(0, Qt.ItemDataRole.UserRole)
         if not isinstance(v, MediaItem): return
         it = v
-        while self.detail_layout.count():
-            w = self.detail_layout.takeAt(0).widget()
-            if w: w.deleteLater()
+        self._clear_layout(self.detail_layout)
         self.detail_layout.setContentsMargins(20, 20, 20, 20)
         self.detail_layout.setSpacing(10)
         # 海报卡：有图用图，无图用占位图（尺寸恒定 240×360）
