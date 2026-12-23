@@ -7,7 +7,8 @@
 - **树状显示**：电影按系列分组（≥2 部同系列自动归组）；剧集按「剧 > 季 > 集」层级。
 - **详情**：中英文名、年份、IMDb 评分（本地 Kodi `.nfo` → TMDB/OMDb 补全）、视频编码/分辨率/帧率/HDR、音频编码/声道/语言、文件大小、加入时间（文件 mtime，NAS 无 birth time）、外部/内嵌字幕、海报。
 - **扫描缓存**：`ffprobe` 结果存入 SQLite（`~/.cache/nas-media-manager/library.db`），按 size+mtime 增量复用。
-- **字幕下载**：OpenSubtitles REST API 与 SubDL 双源，优先级 **中英双语 > 中文 > 英文**，保存到视频所在目录（Kodi 命名：`.zh.srt` / `.en.srt` / `.简体&英文.srt`）。
+- **字幕下载**：zimuku.org（移植 Kodi 插件的云锁验证码 OCR + cookie 复用）+ assrt.net 官方 API 双源，优先级 **中英双语 > 中文 > 英文**；同语言档内按制作信息签名评分（来源 REMUX/BluRay/WEB-DL、分辨率、编码、音轨/HDR、版本、制作组），并多查询（标题/年份、原文件名、中文名、标题+来源+分辨率）。保存到视频所在目录（`.zh.srt` / `.en.srt` / `.简体&英文.srt`，支持 zip/rar/tar 解包选优）。正则查询全空时用 8099 本地 AI 换词重试（设置可关）。
+- **同步验证**：下载后自动检查时间轴结构（条数、首末位置、密度、语言），并用 ffmpeg `silencedetect` 测语音区间做重叠率与 ±90s 偏移搜索；偏移可信时自动校准时间轴，验证失败则删档换下一个候选（设置可关）。
 - **删除**：确认后连同字幕/NFO 伴随文件移入 `~/.local/share/nas-media-manager/trash/`（可恢复），不再有内容时清理空目录。
 - **海报**：本地 `poster.jpg`/`folder.jpg` 等优先，其次 TMDB 下载缓存。
 
