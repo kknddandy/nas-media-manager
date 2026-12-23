@@ -25,8 +25,7 @@ from nas_media_manager.subtitles import SubtitleDownloader
 CONFIG_DIR = Path("~/.config/nas-media-manager").expanduser()
 TRASH_DIR = Path("~/.local/share/nas-media-manager/trash").expanduser()
 DEFAULT_SETTINGS = {"movies_root": "/mnt/NAS/Movies", "tv_root": "/mnt/NAS/TV Shows",
-                    "tmdb_api_key": "", "omdb_api_key": "", "opensubtitles_api_key": "",
-                    "opensubtitles_username": "", "opensubtitles_password": "", "subdl_api_key": ""}
+                    "tmdb_api_key": "", "omdb_api_key": "", "assrt_token": ""}
 
 def load_settings() -> dict:
     s = dict(DEFAULT_SETTINGS)
@@ -101,23 +100,20 @@ class SubtitleWorker(QThread):
     progress = Signal(str); finished = Signal(int, int)
     def __init__(self, settings, items): super().__init__(); self.settings, self.items = settings, items
     def run(self):
-        dl = SubtitleDownloader(self.settings.get("opensubtitles_api_key", ""), self.settings.get("opensubtitles_username", ""),
-                                self.settings.get("opensubtitles_password", ""), self.settings.get("subdl_api_key", ""))
+        dl = SubtitleDownloader(self.settings.get("assrt_token", ""), log=self.progress.emit)
         ok = 0
         for it in self.items:
             self.progress.emit(f"字幕: {Path(it.path).name[:60]}")
             try:
-                if dl.download_for(it, log=self.progress.emit).startswith(("/", "已下载")) or True:
-                    ok += 1  # 计数含已存在；详情见日志
+                self.progress.emit(f"  → {dl.download_for(it)}")
+                ok += 1
             except Exception as e: self.progress.emit(f"  ✗ {e}")
         self.finished.emit(len(self.items), ok)
 
 # ---------- 设置对话框 ----------
 class SettingsDialog(QDialog):
     FIELDS = [("movies_root", "电影目录"), ("tv_root", "剧集目录"), ("tmdb_api_key", "TMDB API Key（可选）"),
-              ("omdb_api_key", "OMDb API Key（可选）"), ("opensubtitles_api_key", "OpenSubtitles API Key"),
-              ("opensubtitles_username", "OpenSubtitles 用户名"), ("opensubtitles_password", "OpenSubtitles 密码"),
-              ("subdl_api_key", "SubDL API Key（免费）")]
+              ("omdb_api_key", "OMDb API Key（可选）"), ("assrt_token", "assrt Token（2.assrt.net 注册后在用户面板查看；不填则仅用 zimuku.org）")]
     def __init__(self, parent, settings):
         super().__init__(parent); self.setWindowTitle("设置"); self.settings = dict(settings)
         form = QFormLayout(self); self.inputs = {}

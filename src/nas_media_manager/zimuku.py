@@ -1,0 +1,248 @@
+"""zimuku.org 字幕源（移植自 Kodi 插件 pizzamx/zimuku_for_kodi，GPL）。
+
+流程：
+- 云锁 Yunsuo 防火墙：挑战页内嵌 base64 BMP 五位数字验证码 → 纯 Python 模板 OCR
+  （100×27、每字 20px、9 个采样点）→ 置 srcurl cookie，提交到根路径
+  /?security_verify_data=…&security_verify_img=<hex(验证码)>，拿到
+  security_session_verify cookie 后存盘复用，后续免验证码。
+- 搜索：/search?q=<标题>（剧集追加 .Sxx）；首页面直接命中用 tr 行，
+  否则进入 div.item.prel 季页面取 div.subs tbody。
+- 语言：首页面取 img alt（「简体中文字幕 English字幕 双语字幕」），季页面取 td.tac.lang img title。
+- 下载：详情页 li.dlsub → 下载列表页 div.clearfix 的链接 → 按 Content-Disposition
+  取文件名，>1KB 才接受；zip/rar/tar 交给 archive.extract_best 挑最优成员。
+"""
+from __future__ import annotations
+import base64, http.cookiejar, os, re, struct, urllib.parse
+from pathlib import Path
+import requests
+from bs4 import BeautifulSoup
+from .archive import extract_best, SUB_EXTS
+from .scanner import MediaItem
+
+# ---- 纯 stdlib BMP OCR（移植自 Kodi 插件 ocr.py） ----
+class BmpOcr:
+    IMG_WIDTH, IMG_HEIGHT, CHAR_WIDTH, NUM_CHARS = 100, 27, 20, 5
+    PIXEL_DATA_OFFSET = 54
+    SAMPLE_POINTS = [(10, 7), (7, 8), (12, 8), (10, 13), (7, 19), (12, 19), (10, 20), (6, 13), (14, 13)]
+    DIGIT_TEMPLATES = {
+        '0': [1, 1, 1, 1, 1, 1, 1, 1, 0], '1': [0, 1, 0, 0, 0, 0, 1, 0, 0],
+        '2': [1, 0, 1, 0, 1, 0, 1, 0, 0], '3': [1, 0, 1, 1, 0, 1, 1, 0, 0],
+        '4': [0, 0, 1, 0, 0, 1, 0, 0, 0], '5': [1, 1, 0, 0, 0, 1, 1, 0, 0],
+        '6': [1, 0, 1, 1, 1, 1, 1, 1, 0], '7': [1, 0, 1, 0, 0, 0, 0, 0, 0],
+        '8': [1, 1, 1, 1, 1, 1, 1, 0, 0], '9': [1, 1, 1, 0, 1, 0, 1, 0, 0],
+    }
+    def __init__(self, b64_string: str):
+        self.image_data = base64.b64decode(b64_string)
+        if len(self.image_data) < self.PIXEL_DATA_OFFSET or self.image_data[:2] != b'BM':
+            raise ValueError("not a BMP")
+        width = struct.unpack_from('<i', self.image_data, 18)[0]
+        height = struct.unpack_from('<i', self.image_data, 22)[0]
+        if (width, height) != (self.IMG_WIDTH, self.IMG_HEIGHT):
+            raise ValueError(f"expected 100x27, got {width}x{height}")
+        self.row_stride = (self.IMG_WIDTH * 3 + 3) & ~3
+    def _pixel(self, x, y):
+        offset = self.PIXEL_DATA_OFFSET + ((self.IMG_HEIGHT - 1 - y) * self.row_stride) + (x * 3)
+        return self.image_data[offset:offset + 3]  # BGR
+    def _is_fg(self, x, y):
+        b, g, r = self._pixel(x, y)
+        return (r + g + b) / 3 < 70
+    def recognize(self) -> str:
+        out, offset = [], 0
+        for i in range(self.NUM_CHARS):
+            vec = [1 if self._is_fg(i * self.CHAR_WIDTH + px - offset, py) else 0 for px, py in self.SAMPLE_POINTS]
+            best, best_diff = '?', float('inf')
+            for digit, tpl in self.DIGIT_TEMPLATES.items():
+                diff = sum(a != b for a, b in zip(vec, tpl))
+                if diff < best_diff: best, best_diff = digit, diff
+            if best == '1': offset += 1
+            elif best == '4': offset -= 1
+            out.append(best)
+        return "".join(out)
+
+def _to_hex(s: str) -> str: return "".join("%02x" % ord(c) for c in s)
+
+CN_NUM = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二', '十三', '十四', '十五']
+
+class ZimukuClient:
+    def __init__(self, base_url: str = "https://zimuku.org", cookie_file: str | Path | None = None, log=print):
+        self.base = base_url.rstrip("/")
+        self.log = log
+        self.cookie_file = Path(cookie_file).expanduser() if cookie_file else None
+        self.s = requests.Session()
+        self.s.headers.update({"User-Agent": "Mozilla/5.0 (compatible; MSIE 10.0; Windows NT 6.1; Trident/6.0)",
+                               "Accept": "text/html, application/xhtml+xml, */*",
+                               "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                               "Accept-Encoding": "gzip, deflate", "Connection": "Keep-Alive"})
+        self.verify_max_try = 3
+        self._load_cookies()
+        self._init_site()
+
+    # ---- cookie 持久化 ----
+    def _load_cookies(self):
+        if not self.cookie_file or not self.cookie_file.exists(): return
+        try:
+            jar = http.cookiejar.MozillaCookieJar(str(self.cookie_file)); jar.load(ignore_discard=True, ignore_expires=True)
+            self.s.cookies.update(jar)
+        except Exception as e: self.log(f"zimuku: 载入 cookie 失败: {e}")
+    def _save_cookies(self):
+        if not self.cookie_file: return
+        try:
+            self.cookie_file.parent.mkdir(parents=True, exist_ok=True)
+            jar = http.cookiejar.MozillaCookieJar(str(self.cookie_file))
+            for c in self.s.cookies: jar.set_cookie(c)
+            jar.save(ignore_discard=True, ignore_expires=True)
+        except Exception as e: self.log(f"zimuku: 保存 cookie 失败: {e}")
+
+    def _init_site(self):
+        init = f"{self.base}/?security_verify_data=313932302c31303830"
+        for _ in range(2):
+            _, body = self._get(init)
+            if body is not None and not self._is_challenge(body): break
+
+    @staticmethod
+    def _is_challenge(content: bytes | None) -> bool:
+        return bool(content) and b'class="verifyimg"' in content
+
+    def _get(self, url: str, **kwargs) -> tuple[dict, bytes | None]:
+        try:
+            r = self.s.get(url, timeout=30, **kwargs)
+            if self._is_challenge(r.content) and self._verify(url, r):
+                r = self.s.get(url, timeout=30, **kwargs)
+            return r.headers, r.content
+        except Exception as e:
+            self.log(f"zimuku: 请求失败 {url}: {e}"); return {}, None
+
+    def _verify(self, url: str, first: requests.Response | None = None) -> bool:
+        for attempt in range(self.verify_max_try):
+            try:
+                resp = first if (attempt == 0 and first is not None) else self.s.get(url, timeout=30)
+                if not self._is_challenge(resp.content):
+                    self._save_cookies(); return True
+                soup = BeautifulSoup(resp.content, "html.parser")
+                img = soup.find(attrs={"class": "verifyimg"})
+                src = img.get("src", "") if img else ""
+                marker = "data:image/bmp;base64,"
+                if marker not in src: self.log("zimuku: 挑战页无验证码图"); return False
+                try: code = BmpOcr(src.split(marker)[1]).recognize()
+                except Exception as e: self.log(f"zimuku: OCR 失败: {e}"); first = None; continue
+                self.log(f"zimuku: 验证码 OCR={code}")
+                if not code.isdigit() or len(code) != 5: first = None; continue
+                host = urllib.parse.urlsplit(url).hostname
+                self.s.cookies.set("srcurl", _to_hex(url), path="/", domain=host)
+                m = re.search(rb"security_verify_data=([0-9a-fA-F]+)", resp.content or b"")
+                verify_data = m.group(1).decode() if m else "313932302c31303830"
+                parsed = urllib.parse.urlsplit(url)
+                verify_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/",
+                    f"security_verify_data={verify_data}&security_verify_img={_to_hex(code)}", ""))
+                self.s.get(verify_url, timeout=30, headers={"Referer": url})
+                confirmed = self.s.get(url, timeout=30)
+                if not self._is_challenge(confirmed.content):
+                    self._save_cookies(); return True
+                self.log("zimuku: 验证码被拒，重试"); first = None
+            except Exception as e:
+                self.log(f"zimuku: 验证异常: {e}"); first = None
+        return False
+
+    # ---- 解析（纯函数，便于测试） ----
+    def _langs_from_row(self, tr, mode: int) -> list[str]:
+        langs: list[str] = []
+        try:
+            if mode == 1:
+                alt = (tr.img.get("alt") or "").replace("\xa0", " ")
+                langs = [p.rstrip("字幕").strip() for p in alt.split() if p.strip()]
+            else:
+                td = tr.find("td", class_="tac lang")
+                langs = [(x.get("title") or "").rstrip("字幕").strip() for x in td.find_all("img")] if td else []
+        except Exception: pass
+        return langs
+
+    def _row_to_candidate(self, tr, mode: int) -> dict | None:
+        if tr.a is None: return None
+        if "还有" in tr.a.text or "/subs/" in tr.a.get("href", ""): return None  # 「还有 N 个字幕」聚合行，非字幕条目
+        langs = self._langs_from_row(tr, mode)
+        if any("双语" in l for l in langs): lang = "dual"
+        elif any("简体" in l or "简" in l for l in langs): lang = "chi"
+        elif any("繁" in l for l in langs): lang = "cht"
+        elif any("English" in l or "英" in l for l in langs): lang = "eng"
+        else: lang = "chi"
+        return {"provider": "zimuku", "id": urllib.parse.urljoin(self.base, tr.a["href"]),
+                "lang": lang, "title": tr.a.text.strip(), "release_name": tr.a.text.strip(),
+                "langs": langs}
+
+    def parse_first_page(self, html: bytes, item: MediaItem) -> list[dict]:
+        soup = BeautifulSoup(html or b"", "html.parser")
+        rows = [tr for tr in soup.find_all("tr") if tr.a is not None]
+        if item.kind != "episode":  # 电影：返回全部
+            return [c for r in rows if (c := self._row_to_candidate(r, 1))]
+        s_e, s_e_cn = f"S{item.season:02d}E{item.episode:02d}", f"第{item.season}季第{item.episode}集"
+        hits = []
+        for tr in reversed(rows):
+            if s_e in tr.a.text.upper() or s_e_cn in tr.a.text:
+                c = self._row_to_candidate(tr, 1)
+                if c: hits.append(c)
+        return hits
+
+    def parse_season_page(self, html: bytes, item: MediaItem) -> list[dict]:
+        soup = BeautifulSoup(html or b"", "html.parser")
+        box = soup.find("div", class_="subs box clearfix")
+        if not box or box.tbody is None: return []
+        s_e, s_e_cn = f"S{item.season:02d}E{item.episode:02d}", f"第{item.season}季第{item.episode}集"
+        hits, all_c = [], []
+        for tr in reversed([t for t in box.tbody.find_all("tr") if t.a is not None]):
+            c = self._row_to_candidate(tr, 2)
+            if not c: continue
+            all_c.append(c)
+            if s_e in tr.a.text.upper() or s_e_cn in tr.a.text: hits.append(c)
+        return hits or all_c
+
+    def search(self, item: MediaItem) -> list[dict]:
+        title = item.title_en or item.show_name or ""
+        if item.kind == "episode":
+            query = f"{title}.S{item.season:02d}" if item.season else title
+        else:
+            query = f"{title} {item.year}" if item.year else title
+        _, data = self._get(f"{self.base}/search?q={urllib.parse.quote(query)}")
+        if not data: return []
+        hits = self.parse_first_page(data, item)
+        if hits: return hits
+        if item.kind != "episode": return []
+        # 未直接命中：进入匹配季的季页面
+        soup = BeautifulSoup(data, "html.parser")
+        want = CN_NUM[item.season - 1] if item.season and 1 <= item.season <= len(CN_NUM) else None
+        for s in soup.find_all("div", class_="item prel clearfix"):
+            if not want or f"第{want}季" not in (s.b.text if s.b else ""): continue
+            link = s.find("div", class_="title")
+            if not link or not link.a: continue
+            _, page = self._get(urllib.parse.urljoin(self.base, link.a["href"]))
+            if page: return self.parse_season_page(page, item)
+        return []
+
+    # ---- 下载 ----
+    def download(self, cand: dict, dest: Path) -> Path:
+        _, data = self._get(cand["id"])
+        soup = BeautifulSoup(data or b"", "html.parser")
+        dl = soup.find("li", class_="dlsub")
+        if not dl or not dl.a: raise ValueError("详情页无下载链接")
+        list_url = urllib.parse.urljoin(cand["id"], dl.a["href"])
+        _, list_data = self._get(list_url)
+        soup = BeautifulSoup(list_data or b"", "html.parser")
+        box = soup.find("div", {"class": "clearfix"})
+        if not box: raise ValueError("下载列表页无链接")
+        last_err = None
+        for a in box.find_all("a"):
+            url = urllib.parse.urljoin(list_url, a.get("href", ""))
+            try:
+                headers, payload = self._get(url, headers={"Referer": list_url})
+                cd = headers.get("Content-Disposition", "")
+                if "filename=" not in cd: continue
+                filename = cd.split("filename=")[1].strip().strip('"').strip("'")
+                if payload and len(payload) > 1024:
+                    if Path(filename).suffix.lower() in SUB_EXTS:
+                        dest.with_suffix(Path(filename).suffix.lower()).write_bytes(payload)
+                        return dest.with_suffix(Path(filename).suffix.lower())
+                    got = extract_best(payload, filename)
+                    if got: dest.write_bytes(got[0]); return dest
+                else:
+                    last_err = f"{filename} 仅 {len(payload or b'')} 字节"
+            except Exception as e: last_err = str(e)
+        raise ValueError(f"所有下载链接失败: {last_err}")

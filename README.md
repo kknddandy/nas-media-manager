@@ -28,8 +28,7 @@
 | `movies_root` / `tv_root` | 媒体根目录，默认 `/mnt/NAS/Movies`、`/mnt/NAS/TV Shows` |
 | `tmdb_api_key` | TMDB API Key（补全中英文名/评分/海报，可选） |
 | `omdb_api_key` | OMDb API Key（真实 IMDb 评分，可选） |
-| `opensubtitles_api_key` / 用户名 / 密码 | OpenSubtitles API |
-| `subdl_api_key` | SubDL API Key（免费申请） |
+| `assrt_token` | assrt.net Token（注册后在用户面板查看；不填则仅用 zimuku.org） |
 
 未配置任何 API Key 时，应用仍可完整浏览本地库（文件名 + `.nfo` + `ffprobe`），只是无评分/海报补全与字幕下载。
 
@@ -46,6 +45,9 @@ src/nas_media_manager/
   scanner.py    文件名解析 / ffprobe / .nfo / 字幕与海报发现
   db.py         SQLite 增量缓存
   metadata.py   TMDB + OMDb 补全
-  subtitles.py  OpenSubtitles + SubDL，优先级排序
+  subtitles.py  编排 + 优先级排序
+  zimuku.py     zimuku.org（Yunsuo OCR + cookie 复用 + HTML 解析）
+  assrt.py      assrt.net 官方 API
+  archive.py    zip/rar/tar 解包选优
   app.py        PySide6 界面（树 + 详情，后台线程扫描/补全/字幕）
 ```
