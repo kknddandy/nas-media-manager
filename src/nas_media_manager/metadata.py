@@ -1,8 +1,13 @@
-"""元数据补全：TMDB（需 API Key，可选）+ OMDb（可选）。本地 NFO/文件名优先，无 Key 时优雅降级。"""
+"""元数据补全：Rotten Tomatoes（免 Key，抓搜索页 Tomatometer）+ TMDB/OMDb（需 Key，可选）。
+
+免配置路径：本地 NFO/文件名 + RT 评分。IMDb 直连已被机器人墙拦截（202/401），
+故无 Key 时 IMDb 分只取 NFO；配置 TMDB/OMDb Key 后补全 IMDb 分、中文名、海报。
+"""
 from __future__ import annotations
 import os
 from pathlib import Path
 import requests
+from .rottentomatoes import RottenTomatoesClient
 from .scanner import MediaItem
 
 TMDB_BASE = "https://api.themoviedb.org/3"
@@ -15,9 +20,10 @@ class MetadataEnricher:
         self.cache_dir = Path(cache_dir).expanduser(); self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.session = requests.Session()
         self.session.headers["User-Agent"] = "NASMediaManager/0.1"
+        self.rt = RottenTomatoesClient(log=print)
 
     @property
-    def available(self) -> bool: return bool(self.tmdb_key)
+    def available(self) -> bool: return True  # RT 免 Key 始终可用
 
     def _tmdb(self, endpoint: str, **params) -> dict:
         if not self.tmdb_key: return {}
@@ -45,7 +51,14 @@ class MetadataEnricher:
         return ""
 
     def enrich(self, item: MediaItem) -> MediaItem:
-        if not self.available: return item
+        # 1) 免 Key：Rotten Tomatoes Tomatometer
+        try: self.rt.enrich(item)
+        except Exception: pass
+        if not self.tmdb_key:
+            if not item.imdb_rating and item.nfo_rating: item.imdb_rating = item.nfo_rating
+            item.enriched = bool(item.rt_score or item.imdb_rating)
+            return item
+        # 2) 有 Key：TMDB 中文名/海报/类型 + OMDb 真实 IMDb 分
         query = item.title_en or item.show_name or ""
         year = item.year
         if item.kind == "movie":

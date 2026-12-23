@@ -102,6 +102,8 @@ class MediaItem:
     tmdb_id: int | None = None
     imdb_id: str = ""
     imdb_rating: float | None = None
+    rt_score: int | None = None      # Rotten Tomatoes Tomatometer（百分比，免 Key 抓取）
+    rt_url: str = ""
     overview: str = ""
     genres: list = field(default_factory=list)
     enriched: bool = False

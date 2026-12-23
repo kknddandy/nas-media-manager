@@ -186,7 +186,7 @@ class MainWindow(QMainWindow):
         row = QTreeWidgetItem([it.display_title,
             f"{it.resolution or ''} {it.video_codec.upper() if it.video_codec else ''} {it.pix_fmt or ''} {it.hdr or ''}".strip(),
             " / ".join(f"{a['codec'].upper() if a.get('codec') else ''} {a.get('channels','')} {a.get('language','')}".strip() for a in it.audio[:2]) or "—",
-            fmt_size(it.size), f"★ {it.imdb_rating:.1f}" if it.imdb_rating else "—",
+            fmt_size(it.size), f"★ {it.imdb_rating:.1f}" if it.imdb_rating else (f"RT {it.rt_score}%" if it.rt_score else "—"),
             "双语" if any(s.get("dual") for s in it.external_subs) else (f"{len(it.external_subs)} 个" if it.external_subs else "无"),
             it.added[:10] if it.added else "—"])
         row.setData(0, Qt.ItemDataRole.UserRole, it); row.setIcon(0, poster_icon(it.poster))
@@ -263,7 +263,9 @@ class MainWindow(QMainWindow):
         t.setObjectName("posterTitle"); self.detail_layout.addWidget(t)
         meta = QLabel(f"{'剧集' if it.kind=='episode' else '电影'} · {it.year or '—'}"
                       f"{f' · S{it.season:02d}E{it.episode:02d}' if it.season and it.episode else ''}"
-                      f" · {'★ ' + format(it.imdb_rating, '.1f') if it.imdb_rating else '评分未知'}"
+                      f" · {'★ ' + format(it.imdb_rating, '.1f') if it.imdb_rating else ''}"
+                      f"{f' · RT {it.rt_score}%' if it.rt_score else ''}"
+                      f"{' · 评分未知' if not it.imdb_rating and not it.rt_score else ''}"
                       f" · {fmt_duration(it.duration_sec)} · {fmt_size(it.size)}")
         meta.setObjectName("meta"); self.detail_layout.addWidget(meta)
         rows = [("视频", f"{it.video_codec} {it.video_profile} {it.resolution} {it.pix_fmt} {it.fps}fps {it.hdr}"),
@@ -297,11 +299,9 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"扫描完成：{len(items)} 个媒体文件")
 
     def do_enrich(self):
-        sel = self._selected_items() or [i for i in self.items if not i.imdb_rating or not i.poster]
+        sel = self._selected_items() or [i for i in self.items if not i.imdb_rating and not i.rt_score and not i.poster]
         if not sel: QMessageBox.information(self, "补全元数据", "无可补全项"); return
-        if not self.settings.get("tmdb_api_key"):
-            QMessageBox.information(self, "补全元数据", "未配置 TMDB API Key（设置页填写），将只使用本地 NFO/文件名信息。"); return
-        self._busy(True, "正在补全元数据…"); self.worker = EnrichWorker(self.settings, self.db, sel)
+        self._busy(True, "正在补全元数据…（免 Key：烂番茄评分）"); self.worker = EnrichWorker(self.settings, self.db, sel)
         self.worker.progress.connect(lambda m: self.statusBar().showMessage(m))
         self.worker.finished.connect(lambda n: (self._busy(False), self._rebuild_tree(), self._on_select(),
                                                 self.statusBar().showMessage(f"元数据补全完成：{n} 项")))

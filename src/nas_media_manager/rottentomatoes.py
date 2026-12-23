@@ -1,0 +1,70 @@
+"""Rotten Tomatoes 评分（免 API Key，抓搜索页）。
+
+RT 搜索结果行 <search-page-media-row> 自带分数属性，无需进详情页：
+- 电影：release-year="2010" tomatometer-score="86"
+- 剧集：startyear="2024" tomatometerscore="94"
+按年份精确匹配优先，其次取第一个有分数的同名条目。IMDb 直连已被机器人墙
+拦截（202/401），故免配置评分以 Tomatometer 为主，TMDB/OMDb 有 Key 时补充 IMDb 分。
+"""
+from __future__ import annotations
+import html as _html
+import re
+import requests
+from .scanner import MediaItem
+
+ROW_RE = re.compile(r'<search-page-media-row([^>]*)>(.*?)</search-page-media-row>', re.S)
+
+def _attr(attrs: str, *names: str) -> str:
+    for n in names:
+        m = re.search(rf'{re.escape(n)}="([^"]*)"', attrs)
+        if m: return m.group(1)
+    return ""
+
+def parse_search_page(html: str) -> list[dict]:
+    """解析 RT 搜索页，返回 [{title, year, score, url}]（score 为整数百分比或 None）。"""
+    out = []
+    for attrs, body in ROW_RE.findall(html or ""):
+        href = re.search(r'href="(https://www\.rottentomatoes\.com/(?:tv|m)/[^"]+)"', body)
+        if not href: continue
+        title_m = re.search(r'data-qa="info-name"[^>]*>\s*([^<]+)', body)
+        year_s = _attr(attrs, "release-year", "startyear", "releaseyear", "startYear")
+        score_s = _attr(attrs, "tomatometer-score", "tomatometerscore")
+        try: year = int(year_s) if year_s.isdigit() else None
+        except Exception: year = None
+        try: score = int(score_s) if score_s.isdigit() else None
+        except Exception: score = None
+        out.append({"title": _html.unescape(title_m.group(1).strip()) if title_m else "",
+                    "year": year, "score": score, "url": href.group(1)})
+    return out
+
+class RottenTomatoesClient:
+    def __init__(self, log=print):
+        self.log = log
+        self.s = requests.Session()
+        self.s.headers.update({
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9"})
+
+    def search(self, item: MediaItem) -> list[dict]:
+        query = (item.show_name or item.title_en) if item.kind == "episode" else (item.title_en or item.show_name)
+        if not query: return []
+        try:
+            r = self.s.get("https://www.rottentomatoes.com/search",
+                           params={"search": query}, timeout=20)
+            if not r.ok: return []
+        except Exception as e:
+            self.log(f"RT 搜索失败: {e}"); return []
+        rows = parse_search_page(r.text)
+        # 年份精确匹配优先，其次同名首个有分条目
+        if item.year:
+            exact = [x for x in rows if x["year"] == item.year and x["score"] is not None]
+            if exact: return exact
+        return [x for x in rows if x["score"] is not None] or rows
+
+    def enrich(self, item: MediaItem) -> MediaItem:
+        rows = self.search(item)
+        if rows and rows[0]["score"] is not None:
+            item.rt_score = rows[0]["score"]
+            item.rt_url = rows[0]["url"]
+        return item
