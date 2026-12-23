@@ -284,7 +284,7 @@ class MainWindow(QMainWindow):
         split = QSplitter(Qt.Orientation.Horizontal); self.setCentralWidget(split)
         self.tree = QTreeWidget(); self.tree.setHeaderLabels(self.COLUMNS)
         self.tree.header().setSectionResizeMode(0, __import__("PySide6.QtWidgets").QtWidgets.QHeaderView.Stretch)
-        for col, width in ((1, 260), (2, 240), (3, 380), (4, 100), (5, 100), (6, 120)):
+        for col, width in ((1, 260), (2, 240), (3, 380), (4, 100), (5, 100), (6, 145)):
             self.tree.header().setSectionResizeMode(col, __import__("PySide6.QtWidgets").QtWidgets.QHeaderView.Fixed)
             self.tree.setColumnWidth(col, width)
         self.tree.setIconSize(QSize(48, 68))
