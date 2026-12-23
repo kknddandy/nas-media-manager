@@ -1,0 +1,51 @@
+# NAS 媒体管理器（Kodi 媒体库桌面客户端）
+
+管理 `/mnt/NAS/Movies` 与 `/mnt/NAS/TV Shows`：树状媒体库、画质/音质/大小/字幕详情、海报缩略图、字幕下载、删除。
+
+## 功能
+
+- **树状显示**：电影按系列分组（≥2 部同系列自动归组）；剧集按「剧 > 季 > 集」层级。
+- **详情**：中英文名、年份、IMDb 评分（本地 Kodi `.nfo` → TMDB/OMDb 补全）、视频编码/分辨率/帧率/HDR、音频编码/声道/语言、文件大小、加入时间（文件 mtime，NAS 无 birth time）、外部/内嵌字幕、海报。
+- **扫描缓存**：`ffprobe` 结果存入 SQLite（`~/.cache/nas-media-manager/library.db`），按 size+mtime 增量复用。
+- **字幕下载**：OpenSubtitles REST API 与 SubDL 双源，优先级 **中英双语 > 中文 > 英文**，保存到视频所在目录（Kodi 命名：`.zh.srt` / `.en.srt` / `.简体&英文.srt`）。
+- **删除**：确认后连同字幕/NFO 伴随文件移入 `~/.local/share/nas-media-manager/trash/`（可恢复），不再有内容时清理空目录。
+- **海报**：本地 `poster.jpg`/`folder.jpg` 等优先，其次 TMDB 下载缓存。
+
+## 运行
+
+```bash
+./scripts/run.sh
+```
+
+首次运行自动创建 `.venv`（Python 3.12）并安装 PySide6。需要图形环境（X11/Wayland）。
+
+## 配置
+
+启动后点 ⚙ 设置，或编辑 `~/.config/nas-media-manager/settings.json`：
+
+| 字段 | 说明 |
+|---|---|
+| `movies_root` / `tv_root` | 媒体根目录，默认 `/mnt/NAS/Movies`、`/mnt/NAS/TV Shows` |
+| `tmdb_api_key` | TMDB API Key（补全中英文名/评分/海报，可选） |
+| `omdb_api_key` | OMDb API Key（真实 IMDb 评分，可选） |
+| `opensubtitles_api_key` / 用户名 / 密码 | OpenSubtitles API |
+| `subdl_api_key` | SubDL API Key（免费申请） |
+
+未配置任何 API Key 时，应用仍可完整浏览本地库（文件名 + `.nfo` + `ffprobe`），只是无评分/海报补全与字幕下载。
+
+## 测试
+
+```bash
+uv run --python .venv/bin/python pytest tests/ -q
+```
+
+## 结构
+
+```
+src/nas_media_manager/
+  scanner.py    文件名解析 / ffprobe / .nfo / 字幕与海报发现
+  db.py         SQLite 增量缓存
+  metadata.py   TMDB + OMDb 补全
+  subtitles.py  OpenSubtitles + SubDL，优先级排序
+  app.py        PySide6 界面（树 + 详情，后台线程扫描/补全/字幕）
+```
