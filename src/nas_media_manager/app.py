@@ -268,7 +268,7 @@ class MainWindow(QMainWindow):
                             + (f"\n内嵌: {', '.join(s.get('language','?') for s in it.embedded_subs)}" if it.embedded_subs else "")),
                 ("类型", ", ".join(it.genres) or "—")]
         for k, val in rows:
-            lab = QLabel(f"<b>{_html.escape(k)}</b><br>{_html.escape(val)}"); lab.setObjectName("meta"); lab.setWordWrap(True)
+            lab = QLabel(f"{k}：\n{val}"); lab.setObjectName("meta"); lab.setWordWrap(True)
             self.detail_layout.addWidget(lab)
         if it.overview or it.nfo_plot:
             p = QLabel(it.overview or it.nfo_plot); p.setObjectName("meta"); p.setWordWrap(True)
