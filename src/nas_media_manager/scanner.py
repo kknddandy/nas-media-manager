@@ -41,7 +41,7 @@ def parse_title(stem: str, year: int | None) -> tuple[str, str | None]:
     s = stem
     if year and f"({year})" in s: s = s.replace(f"({year})", " ")
     s = NOISE.sub(" ", s)
-    s = re.sub(r"\b(5\.1|7\.1|2\.0|5 1|7 1|DD|HD|UHD|BONE|Tigole|Silence|Ghost|RCVR|MrTentsaw)\b", " ", s, flags=re.I)
+    s = re.sub(r"\b(5\.1|7\.1|2\.0|5 1|7 1|DD|HD|UHD|BONE|Tigole|Silence|RCVR|MrTentsaw)\b", " ", s, flags=re.I)
     # 取第一个年份前的部分，避免取到发布组
     parts = re.split(r"\b(?:19|20)\d{2}\b", s, maxsplit=1)
     s = parts[0] if parts else s
