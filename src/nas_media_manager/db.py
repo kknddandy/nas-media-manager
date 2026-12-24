@@ -38,6 +38,11 @@ class LibraryDB:
             self.conn.execute("UPDATE items SET enriched_at=? WHERE path=?", ("now", item.path))
             self.conn.commit()
 
+    def remove(self, path: str):
+        with self._lock:
+            self.conn.execute("DELETE FROM items WHERE path=?", (path,))
+            self.conn.commit()
+
     def enriched_paths(self) -> set[str]:
         with self._lock:
             return {r[0] for r in self.conn.execute("SELECT path FROM items WHERE enriched_at IS NOT NULL")}

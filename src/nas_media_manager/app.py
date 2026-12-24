@@ -139,10 +139,19 @@ class ScanWorker(QThread):
     def request_cancel(self): self.cancelled = True
     def run(self):
         from concurrent.futures import ThreadPoolExecutor, as_completed
+        from nas_media_manager.scanner import plan_numeric_renames, apply_numeric_renames
         jobs, cached_items, n = [], [], 0
         for kind, root in (("movie", self.settings["movies_root"]), ("episode", self.settings["tv_root"])):
             rp = Path(root)
             if not rp.is_dir(): continue
+            # 纯数字文件名（1.mp4 等）→ 按目录名重建，伴随字幕/NFO 同步改名
+            try:
+                plan = plan_numeric_renames(rp, kind)
+                if plan:
+                    moved = apply_numeric_renames(plan)
+                    for old, _new, _sc in plan: self.db.remove(str(old))
+                    if moved: self.progress.emit(0, f"已按目录名重建 {moved} 个数字命名文件")
+            except Exception: traceback.print_exc()
             for dirpath, dirnames, filenames in os.walk(rp):
                 dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d != "$RECYCLE.BIN")
                 for fn in sorted(filenames):

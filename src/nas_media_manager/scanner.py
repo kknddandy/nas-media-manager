@@ -198,6 +198,51 @@ def probe(path: str, timeout: int = 30) -> dict:
 def _channels(layout: str, n: int) -> str:
     return {"1": "Mono", "2": "Stereo", "6": "5.1", "8": "7.1", "4": "4.0"}.get(str(n), layout or f"{n}ch")
 
+NUMERIC_STEM_RE = re.compile(r"^\d{1,4}$")
+
+def plan_numeric_renames(root: Path, kind: str) -> list[tuple[Path, Path, list[Path]]]:
+    """纯数字文件名（如 1.mp4）→ 按目录名重建：[(旧路径, 新路径, 伴随文件)]。
+
+    电影：文件夹名即标题；剧集：文件夹名 + SxxExx（季未知用 S01，集号取数字文件名）。
+    已存在同名目标则跳过（防覆盖）。"""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d != "$RECYCLE.BIN")
+        d = Path(dirpath)
+        if d == root: continue
+        folder = d.name
+        for fn in sorted(filenames):
+            p = d / fn
+            if p.suffix.lower() not in VIDEO_EXTS or not NUMERIC_STEM_RE.match(p.stem): continue
+            if kind == "movie":
+                new_stem = folder
+            else:
+                sm = S_RE.search(folder)
+                season = int(sm.group(1)) if sm else 1
+                base = re.sub(r"\.S\d{1,2}$", "", folder)
+                new_stem = f"{base}.S{season:02d}E{int(p.stem):02d}"
+            new = p.with_name(new_stem + p.suffix)
+            if new.exists() or new == p: continue
+            sidecars = [f for f in d.iterdir() if f.is_file()
+                        and (f.stem == p.stem or f.name.startswith(p.stem + "."))
+                        and f.suffix.lower() != p.suffix.lower()]
+            out.append((p, new, sidecars))
+    return out
+
+def apply_numeric_renames(plan: list[tuple[Path, Path, list[Path]]]) -> int:
+    """执行重命名（含伴随字幕/NFO 同步改名），返回成功数。"""
+    moved = 0
+    for old, new, sidecars in plan:
+        try:
+            old.rename(new)
+            for sc in sidecars:
+                suffix = sc.name[len(old.stem):]  # 「1.chs.srt」→「.chs.srt」
+                sc.rename(new.with_name(new.stem + suffix))
+            moved += 1
+        except OSError:
+            pass
+    return moved
+
 def build_item(path: str, kind: str, show_name: str = "", show_cn: str | None = None) -> MediaItem:
     p = Path(path); st = p.stat()
     year = parse_year(p.stem)
@@ -209,6 +254,17 @@ def build_item(path: str, kind: str, show_name: str = "", show_cn: str | None = 
         sm = S_RE.search(p.stem)
         season = int(sm.group(1)) if sm else None
     title_en, title_cn = parse_title(p.stem, year)
+    # 纯数字文件名（如 1.mp4）：回退用目录名解析，集号保留数字
+    if NUMERIC_STEM_RE.match(p.stem):
+        parent_stem = p.parent.name
+        pt, pc = parse_title(parent_stem, parse_year(parent_stem))
+        if pt: title_en = pt
+        if pc and not title_cn: title_cn = pc
+        if not year: year = parse_year(parent_stem)
+        if kind == "episode":
+            episode = int(p.stem)
+            sm2 = S_RE.search(parent_stem)
+            if season is None and sm2: season = int(sm2.group(1))
     item = MediaItem(path=str(p), kind=kind, title_en=title_en, title_cn=title_cn, year=year,
                      season=season, episode=episode, show_name=show_name, show_cn=show_cn,
                      size=st.st_size, added=datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"))
