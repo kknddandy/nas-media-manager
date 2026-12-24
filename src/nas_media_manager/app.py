@@ -277,6 +277,7 @@ class MainWindow(QMainWindow):
         super().__init__(); self.setWindowTitle("NAS 媒体库 — Kodi 管理"); self.resize(1800, 1000)
         self.settings = load_settings(); self.db = LibraryDB(); self.items: list[MediaItem] = []
         self._workers: list[QThread] = []  # 在途后台任务：禁止销毁运行中的 QThread
+        self._active_kinds: set[str] = set()  # 按类型互斥：不同类型任务可并行，同一类型不重复
         self._build_ui(); self._apply_style()
         self.statusBar().showMessage("就绪 — 点击「扫描」开始（首次会用 ffprobe 探测全部文件，结果存入缓存）")
 
@@ -514,12 +515,14 @@ class MainWindow(QMainWindow):
         if on: self.progress.setRange(0, 0)
         if msg: self.statusBar().showMessage(msg)
 
-    def _launch(self, worker: QThread) -> bool:
-        """单任务互斥：已有任务在跑时拒绝新任务（重赋 self.worker 会销毁运行中的线程）。"""
-        if any(w.isRunning() for w in self._workers):
-            self.statusBar().showMessage("已有任务正在运行，请等待完成"); return False
+    def _launch(self, worker: QThread, kind: str) -> bool:
+        """按类型互斥：同类任务已在跑时拒绝；不同类型（扫描/补全/字幕）可并行。"""
+        if kind in self._active_kinds:
+            self.statusBar().showMessage(f"「{kind}」任务正在运行，请等待完成"); return False
+        self._active_kinds.add(kind)
         self._workers.append(worker)
-        def _done(*_args, _w=worker):
+        def _done(*_args, _w=worker, _k=kind):
+            self._active_kinds.discard(_k)
             if _w in self._workers: self._workers.remove(_w)
             _w.deleteLater()
         worker.finished.connect(_done)
@@ -538,11 +541,12 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     def do_scan(self):
-        if not self._launch(ScanWorker(self.settings, self.db)): return
+        wkr = ScanWorker(self.settings, self.db)
+        if not self._launch(wkr, "扫描"): return
         self._busy(True, "正在扫描…")
-        self.worker = self._workers[-1]
-        self.worker.progress.connect(lambda n, p: self.statusBar().showMessage(f"已扫描 {n} 个文件… {Path(p).name[:50]}"))
-        self.worker.finished.connect(self._on_scanned)
+        self.worker = wkr
+        wkr.progress.connect(lambda n, p: self.statusBar().showMessage(f"已扫描 {n} 个文件… {Path(p).name[:50]}"))
+        wkr.finished.connect(self._on_scanned)
 
     def _on_scanned(self, items):
         self.items = items; self._busy(False); self._rebuild_tree()
@@ -553,7 +557,7 @@ class MainWindow(QMainWindow):
 
     def _start_enrich(self, sel: list, msg: str):
         wkr = EnrichWorker(self.settings, self.db, sel)
-        if not self._launch(wkr): return
+        if not self._launch(wkr, "补全元数据"): return
         self._busy(True, msg)
         wkr.progress.connect(lambda m: self.statusBar().showMessage(m))
         wkr.finished.connect(lambda n: (self._busy(False), self._rebuild_tree(), self._on_select(),
@@ -568,7 +572,7 @@ class MainWindow(QMainWindow):
         sel = self._selected_items()
         if not sel: QMessageBox.information(self, "下载字幕", "请先在树中选择媒体（可多选、含分组）"); return
         wkr = SubtitleWorker(self.settings, sel)
-        if not self._launch(wkr): return
+        if not self._launch(wkr, "下载字幕"): return
         self._busy(True, "正在下载字幕…")
         wkr.progress.connect(lambda m: self.statusBar().showMessage(m))
         wkr.finished.connect(lambda a, b: (self._busy(False), self._rebuild_tree(), self._on_select(),

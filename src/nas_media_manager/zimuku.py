@@ -12,7 +12,7 @@
   取文件名，>1KB 才接受；zip/rar/tar 交给 archive.extract_best 挑最优成员。
 """
 from __future__ import annotations
-import base64, http.cookiejar, os, re, struct, urllib.parse
+import base64, http.cookiejar, os, re, struct, threading, urllib.parse
 from pathlib import Path
 import requests
 from bs4 import BeautifulSoup
@@ -63,6 +63,8 @@ def _to_hex(s: str) -> str: return "".join("%02x" % ord(c) for c in s)
 
 CN_NUM = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二', '十三', '十四', '十五']
 
+_COOKIE_LOCK = threading.Lock()
+
 class ZimukuClient:
     def __init__(self, base_url: str = "https://zimuku.org", cookie_file: str | Path | None = None, log=print,
                  ai_fallback: bool = True):
@@ -92,7 +94,11 @@ class ZimukuClient:
             self.cookie_file.parent.mkdir(parents=True, exist_ok=True)
             jar = http.cookiejar.MozillaCookieJar(str(self.cookie_file))
             for c in self.s.cookies: jar.set_cookie(c)
-            jar.save(ignore_discard=True, ignore_expires=True)
+            # 原子写：先写临时文件再替换，避免补全/字幕并行时互相覆盖
+            with _COOKIE_LOCK:
+                tmp = self.cookie_file.with_suffix(".tmp")
+                jar.save(filename=str(tmp), ignore_discard=True, ignore_expires=True)
+                os.replace(tmp, self.cookie_file)
         except Exception as e: self.log(f"zimuku: 保存 cookie 失败: {e}")
 
     def _init_site(self):
