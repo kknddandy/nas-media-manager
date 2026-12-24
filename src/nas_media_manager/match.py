@@ -80,7 +80,7 @@ def extract_signature(item: MediaItem) -> Signature:
     sig.editions = _match_all(EDITION_PATTERNS, name)
     sig.bits = _match_all(BIT_PATTERNS, name)
     m = re.search(r"[-._]([A-Za-z0-9]{2,12})(?:\[[^\]]*\])?$", name.rsplit(".", 1)[0])
-    if m and m.group(1).upper() not in ("MKV", "MP4", "TS", "AVI"):
+    if m and m.group(1).upper() not in ("MKV", "MP4", "TS", "AVI") and not m.group(1).isdigit():
         sig.group = m.group(1)
     return sig
 

@@ -6,7 +6,7 @@
 Token 在 assrt.net 注册后于用户面板查看（https://2.assrt.net/usercp.php），20 次/分钟/IP。
 """
 from __future__ import annotations
-import os
+import os, threading, time
 from pathlib import Path
 import requests
 from .archive import extract_best, SUB_EXTS
@@ -39,12 +39,17 @@ class AssrtClient:
         self.log = log
         self.s = requests.Session()
         self.s.headers.update({"User-Agent": "NASMediaManager/0.1"})
+        self._rate_lock = threading.Lock(); self._last_api = 0.0
 
     @property
     def configured(self) -> bool: return bool(self.token)
 
     def _api(self, endpoint: str, **params) -> dict:
         if not self.token: return {}
+        with self._rate_lock:  # assrt 限 20 次/分钟/IP：API 调用间至少间隔 3.1s
+            wait = 3.1 - (time.monotonic() - self._last_api)
+            if wait > 0: time.sleep(wait)
+            self._last_api = time.monotonic()
         try:
             r = self.s.get(f"{API}/{endpoint}", params={"token": self.token, **params}, timeout=20)
             d = r.json() if r.ok else {}

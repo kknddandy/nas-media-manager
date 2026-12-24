@@ -149,18 +149,30 @@ def _lang_of_sub(p: Path) -> tuple[str, str, bool]:
     return code or "und", label, dual
 
 def find_external_subs(video: Path) -> list:
-    """同目录、stem 与视频同前缀（视频 stem 或其首段）的字幕，避免误收相邻集。"""
+    """同目录、stem 与视频同前缀（视频 stem 或其首段）的字幕，避免误收相邻集。
+    前缀匹配要求完整前缀或点号边界：S01E01 不会误收 S01E010 的字幕。"""
     out = []
     if not video.parent.is_dir():
         return out
-    prefixes = [video.stem.lower(), video.stem.split(".")[0].lower()]
+    full = video.stem.lower()
+    first = full.split(".")[0]
+    is_ep = bool(SE_RE.search(video.stem))
+    def _match(p: Path) -> bool:
+        ps, pn = p.stem.lower(), p.name.lower()
+        if ps == full or ps.startswith(full + ".") or pn.startswith(full + "."):
+            return True
+        # 首段回退（如 Movie.chs.srt 对 Movie.2010.mkv）：仅电影、且字幕 stem 只两段（首段+语言），
+        # 避免 Movie.2010Extra.chs.srt 这类不同影片被误收；剧集首段是剧名，会误收整季其他集
+        if not is_ep and first != full and len(ps.split(".")) == 2 and ps.split(".")[0] == first:
+            return True
+        return False
     for base in (video.parent, video.parent.parent):  # 同目录 + 上级目录（松散字幕放根目录的情况）
         if not base.is_dir():
             continue
         for p in sorted(base.iterdir()):
             if not p.is_file() or p.suffix.lower() not in SUB_EXTS:
                 continue
-            if p.stem.lower().startswith(prefixes[0]) or p.name.lower().startswith(prefixes[0]):
+            if _match(p):
                 code, label, dual = _lang_of_sub(p)
                 entry = {"path": str(p), "lang": code, "label": label, "dual": dual}
                 if entry not in out:
@@ -176,9 +188,9 @@ def find_poster(video: Path, search_root: Path | None = None) -> str:
     # 与视频同名的图片
     for ext in IMAGE_EXTS:
         cands.append(parent / f"{video.stem}{ext}")
-    # 上级目录（剧集 poster.jpg）
+    # 上级目录（剧集 poster.jpg），但必须在媒体根内，避免拿到 /mnt/NAS 或更上层的无关图片
     for up in [parent.parent, parent.parent.parent]:
-        if up and str(up).startswith(str(search_root or "/")):
+        if up and str(up).startswith(str(search_root or "/nonexistent")):
             for name in POSTER_NAMES:
                 for ext in IMAGE_EXTS:
                     cands.append(up / f"{name}{ext}")
@@ -237,13 +249,15 @@ def apply_numeric_renames(plan: list[tuple[Path, Path, list[Path]]]) -> int:
             old.rename(new)
             for sc in sidecars:
                 suffix = sc.name[len(old.stem):]  # 「1.chs.srt」→「.chs.srt」
-                sc.rename(new.with_name(new.stem + suffix))
+                target = new.with_name(new.stem + suffix)
+                if target.exists(): continue  # 不覆盖已存在的伴随文件
+                sc.rename(target)
             moved += 1
         except OSError:
             pass
     return moved
 
-def build_item(path: str, kind: str, show_name: str = "", show_cn: str | None = None) -> MediaItem:
+def build_item(path: str, kind: str, show_name: str = "", show_cn: str | None = None, search_root: str | None = None) -> MediaItem:
     p = Path(path); st = p.stat()
     year = parse_year(p.stem)
     m = SE_RE.search(p.stem)
@@ -301,7 +315,10 @@ def build_item(path: str, kind: str, show_name: str = "", show_cn: str | None = 
                 num, den = fr.split("/"); item.fps = f"{int(num)/int(den):.3f}" if int(den) else fr
             except Exception: item.fps = fr
             if any(k in str(s.get("tags", {})).lower() for k in ("hdr10", "dovi", "dolby vision")) or "hdr" in str(s.get("side_data_list", "")).lower():
-                item.hdr = "HDR10/DV"
+                sd = (str(s.get("side_data_list", "")) + " " + str(s.get("tags", {}))).lower()
+                if "dolby vision" in sd or "dovi" in sd: item.hdr = "Dolby Vision"
+                elif "hdr10+" in sd: item.hdr = "HDR10+"
+                elif "hdr" in sd: item.hdr = "HDR10"
         elif s.get("codec_type") == "audio":
             item.audio.append({"codec": s.get("codec_name", ""), "profile": s.get("profile", ""),
                                "channels": _channels(s.get("channel_layout", ""), s.get("channels", 0)),
@@ -311,7 +328,7 @@ def build_item(path: str, kind: str, show_name: str = "", show_cn: str | None = 
             item.embedded_subs.append({"codec": s.get("codec_name", ""), "language": lang,
                                        "title": tags.get("title", "")})
     item.external_subs = find_external_subs(p)
-    item.poster = find_poster(p)
+    item.poster = find_poster(p, Path(search_root) if search_root else None)
     return item
 
 def scan_library(roots: dict[str, str], progress=None) -> list[MediaItem]:
@@ -326,12 +343,12 @@ def scan_library(roots: dict[str, str], progress=None) -> list[MediaItem]:
                 if Path(fn).suffix.lower() not in VIDEO_EXTS: continue
                 p = Path(dirpath) / fn
                 if kind == "movie":
-                    items.append(build_item(str(p), "movie"))
+                    items.append(build_item(str(p), "movie", search_root=str(rp)))
                 else:
                     # 剧名 = TV Shows 下一级目录；顶层散文件取文件名标题
                     rel = p.relative_to(rp)
                     show = rel.parts[0] if len(rel.parts) > 1 else parse_title(p.stem, parse_year(p.stem))[0]
                     cn = extract_cn(rel.parts[0]) if len(rel.parts) > 1 else None
-                    items.append(build_item(str(p), "episode", show_name=show, show_cn=cn))
+                    items.append(build_item(str(p), "episode", show_name=show, show_cn=cn, search_root=str(rp)))
                 if progress: progress(len(items), str(p))
     return items

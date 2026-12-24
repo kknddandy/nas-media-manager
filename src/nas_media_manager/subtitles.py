@@ -62,11 +62,11 @@ def needs_subtitle(item: MediaItem, prefs) -> bool:
 class SubtitleDownloader:
     def __init__(self, assrt_token: str = "", zimuku_cookie_file: str | None = None,
                  log=print, verify: bool = True, auto_shift: bool = True, ai_fallback: bool = True,
-                 ai_port: int = 8099, subtitle_languages=None):
+                 ai_port: int = 8099, ai_model: str = "muse-glimmer-1.5-30b", subtitle_languages=None):
         self.log = log
         self.verify_enabled, self.auto_shift = verify, auto_shift
         self.prefs = set(subtitle_languages) if subtitle_languages else {"zh", "dual"}
-        self.zimuku = ZimukuClient(cookie_file=zimuku_cookie_file or os.path.expanduser("~/.cache/nas-media-manager/zimuku_cookies.txt"), log=log, ai_fallback=ai_fallback, ai_port=ai_port)
+        self.zimuku = ZimukuClient(cookie_file=zimuku_cookie_file or os.path.expanduser("~/.cache/nas-media-manager/zimuku_cookies.txt"), log=log, ai_fallback=ai_fallback, ai_port=ai_port, ai_model=ai_model)
         self.assrt = AssrtClient(assrt_token, log=log)
 
     def _dest_name(self, video: Path, cand: dict) -> Path:

@@ -49,6 +49,7 @@
 | `omdb_api_key` | OMDb API Key（真实 IMDb 评分，可选） |
 | `assrt_token` | assrt.net Token（注册后在用户面板查看；不填则仅用 zimuku.org） |
 | `ai_port` | 本地 AI 端口（字幕正则搜不到时用本地模型换词，默认 8099） |
+| `ai_model` | 本地 AI 模型名（默认 `muse-glimmer-1.5-30b`） |
 | `verify_subtitles` / `auto_shift` | 下载后验证同步 / 偏移可信时自动校准 |
 | `ai_fallback` | 正则搜不到时用本地 AI 换词 |
 | `auto_posters` | 扫描后自动下载缺失海报/评分/中文名 |

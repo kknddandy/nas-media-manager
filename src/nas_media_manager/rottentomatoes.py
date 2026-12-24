@@ -39,6 +39,9 @@ def parse_search_page(html: str) -> list[dict]:
                     "poster": poster_m.group(1) if poster_m else ""})
     return out
 
+def _norm_title(s: str) -> str:
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", (s or "").lower())
+
 def _big_poster_url(thumb: str) -> str:
     """RT 缩略图 fit-in/80x126 改写为 500x750 大图（CDN 忽略签名与尺寸绑定，实测 200）。"""
     return re.sub(r"/fit-in/\d+x\d+/", "/fit-in/500x750/", thumb) if thumb else ""
@@ -62,10 +65,13 @@ class RottenTomatoesClient:
         except Exception as e:
             self.log(f"RT 搜索失败: {e}"); return []
         rows = parse_search_page(r.text)
-        # 年份精确匹配优先（有无分数都行，海报也要用），其次同名首个有分条目
+        # 年份精确匹配优先（有无分数都行，海报也要用），且要求标题相近，避免拿到同年份其他片的评分/海报
         if item.year:
             exact = [x for x in rows if x["year"] == item.year]
-            if exact: return exact
+            if exact:
+                q = _norm_title(query)
+                titled = [x for x in exact if _norm_title(x["title"]) and (_norm_title(x["title"]) in q or q in _norm_title(x["title"]))]
+                return titled or exact
         return [x for x in rows if x["score"] is not None] or rows
 
     def enrich(self, item: MediaItem) -> MediaItem:

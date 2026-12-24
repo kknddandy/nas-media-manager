@@ -7,7 +7,7 @@ from __future__ import annotations
 import html as _html, json, os, shutil, sys, traceback
 from datetime import datetime
 from pathlib import Path
-from PySide6.QtCore import QRect, QThread, Qt, Signal, QSize
+from PySide6.QtCore import QRect, QThread, Qt, Signal, QSize, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTreeWidget, QTreeWidgetItem, QLabel, QPushButton, QLineEdit, QDialog, QFormLayout,
@@ -26,7 +26,7 @@ TRASH_DIR = Path("~/.local/share/nas-media-manager/trash").expanduser()
 DEFAULT_SETTINGS = {"movies_root": "/mnt/NAS/Movies", "tv_root": "/mnt/NAS/TV Shows",
                     "tmdb_api_key": "", "omdb_api_key": "", "assrt_token": "",
                     "verify_subtitles": True, "auto_shift": True, "ai_fallback": True,
-                    "auto_posters": True, "ai_port": 8099, "subtitle_languages": ["zh", "dual"]}
+                    "auto_posters": True, "ai_port": 8099, "ai_model": "muse-glimmer-1.5-30b", "subtitle_languages": ["zh", "dual"]}
 
 def load_settings() -> dict:
     s = dict(DEFAULT_SETTINGS)
@@ -36,7 +36,10 @@ def load_settings() -> dict:
 
 def save_settings(s: dict):
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    (CONFIG_DIR / "settings.json").write_text(json.dumps(s, ensure_ascii=False, indent=2))
+    tmp = CONFIG_DIR / "settings.json.tmp"
+    tmp.write_text(json.dumps(s, ensure_ascii=False, indent=2))
+    os.chmod(tmp, 0o600)  # 含 API Key/Token，仅本人可读
+    os.replace(tmp, CONFIG_DIR / "settings.json")
 
 def fmt_size(n: int) -> str:
     for u in ("B", "KB", "MB", "GB", "TB"):
@@ -48,6 +51,10 @@ def fmt_duration(sec: float | None) -> str:
     if not sec: return "—"
     h, rem = divmod(int(sec), 3600); m, s = divmod(rem, 60)
     return f"{h}h {m:02d}m" if h else f"{m}m {s:02d}s"
+
+def is_sidecar(src: Path, side: Path) -> bool:
+    """同 stem 或 stem+点号前缀的伴随文件；避免 S01E01 误 matched S01E010。"""
+    return side.stem == src.stem or side.name.startswith(src.stem + ".")
 
 _PLACEHOLDER_CACHE: dict[tuple, QPixmap] = {}
 
@@ -88,10 +95,24 @@ def _placeholder_pixmap(title: str, year: int | None, w: int, h: int) -> QPixmap
     _PLACEHOLDER_CACHE[key] = pix
     return pix
 
+_POSTER_PIX_CACHE: dict[tuple, QPixmap] = {}
+
+def poster_pixmap(path: str, w: int, h: int) -> QPixmap | None:
+    """带缓存的海报缩略图：避免每次重建树/切换选中都从磁盘解码大图。"""
+    if not path or not Path(path).is_file(): return None
+    key = (path, w, h, Path(path).stat().st_mtime)
+    pix = _POSTER_PIX_CACHE.get(key)
+    if pix is None:
+        src = QPixmap(path)
+        if src.isNull(): return None
+        pix = src.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        if len(_POSTER_PIX_CACHE) > 600: _POSTER_PIX_CACHE.clear()
+        _POSTER_PIX_CACHE[key] = pix
+    return pix
+
 def poster_icon(path: str, title: str = "", year: int | None = None, w=48, h=68):
-    if path and Path(path).is_file():
-        pix = QPixmap(path)
-        if not pix.isNull(): return QIcon(pix.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+    pix = poster_pixmap(path, w, h)
+    if pix is not None: return QIcon(pix)
     return QIcon(_placeholder_pixmap(title or "?", year, w, h))
 
 def build_tags(it: MediaItem) -> list[str]:
@@ -120,7 +141,8 @@ def build_tags(it: MediaItem) -> list[str]:
     import re as _re
     has_atmos = bool(_re.search(r"\batmos\b", it.path, _re.I))
     for a in it.audio[:2]:
-        layout = {"5.1": "5.1", "7.1": "7.1", "Stereo": "Stereo", "Mono": "Mono", "2.0": "2.0"}.get(a.get("layout") or a.get("channels") or "", "")
+        raw = a.get("channels") or a.get("layout") or ""  # channels 已归一化（Stereo/5.1…），layout 是 ffprobe 原始小写
+        layout = {"stereo": "Stereo", "mono": "Mono"}.get(raw.lower(), raw)
         code = {"dts": "DTS", "truehd": "TrueHD", "eac3": "E-AC3", "ec3": "E-AC3", "ac3": "AC3",
                 "aac": "AAC", "flac": "FLAC", "pcm_s16le": "PCM", "pcm_s24le": "PCM"}.get((a.get("codec") or "").lower(), "")
         tag = " ".join(x for x in (layout, code) if x)
@@ -166,18 +188,23 @@ class ScanWorker(QThread):
                         rel = p.relative_to(rp)
                         show = rel.parts[0] if len(rel.parts) > 1 else parse_title(p.stem, parse_year(p.stem))[0]
                         cn = extract_cn(rel.parts[0]) if len(rel.parts) > 1 else None
-                    jobs.append((str(p), kind, show, cn))
+                    jobs.append((str(p), kind, show, cn, str(rp)))
         items = list(cached_items)
         def _build(args):
-            path, kind, show, cn = args
-            it = build_item(path, kind, show, cn); self.db.put(it); return it
+            path, kind, show, cn, root = args
+            if self.cancelled: return None
+            it = build_item(path, kind, show, cn, search_root=root)
+            if self.cancelled: return None  # 取消后不再写 DB，避免关窗后仍有线程落盘
+            self.db.put(it); return it
         done = 0
         pool = ThreadPoolExecutor(max_workers=4)  # ffprobe 是子进程，4 线程并行探测
         try:
             for fut in as_completed([pool.submit(_build, j) for j in jobs]):
                 if self.cancelled: break
                 done += 1
-                try: items.append(fut.result())
+                try:
+                    it = fut.result()
+                    if it is not None: items.append(it)
                 except Exception: traceback.print_exc()
                 self.progress.emit(done + len(cached_items), f"ffprobe {done}/{len(jobs)}")
         finally:
@@ -189,7 +216,7 @@ class EnrichWorker(QThread):
     def __init__(self, settings, db, items): super().__init__(); self.settings, self.db, self.items = settings, db, items; self.cancelled = False
     def request_cancel(self): self.cancelled = True
     def run(self):
-        en = MetadataEnricher(self.settings.get("tmdb_api_key", ""), self.settings.get("omdb_api_key", ""))
+        en = MetadataEnricher(self.settings.get("tmdb_api_key", ""), self.settings.get("omdb_api_key", ""), log=self.progress.emit)
         done = 0
         for idx, it in enumerate(self.items, 1):
             if self.cancelled: break
@@ -215,6 +242,7 @@ class SubtitleWorker(QThread):
                                 auto_shift=bool(self.settings.get("auto_shift", True)),
                                 ai_fallback=bool(self.settings.get("ai_fallback", True)),
                                 ai_port=self._ai_port(),
+                                ai_model=self.settings.get("ai_model") or "muse-glimmer-1.5-30b",
                                 subtitle_languages=self.settings.get("subtitle_languages"))
         ok = 0
         for it in self.items:
@@ -242,6 +270,7 @@ class AllSubtitlesWorker(QThread):
                                   auto_shift=bool(self.settings.get("auto_shift", True)),
                                   ai_fallback=bool(self.settings.get("ai_fallback", True)),
                                   ai_port=self._ai_port(self.settings),
+                                  ai_model=self.settings.get("ai_model") or "muse-glimmer-1.5-30b",
                                   subtitle_languages=self.settings.get("subtitle_languages"))
     @staticmethod
     def _ai_port(settings):
@@ -269,7 +298,7 @@ class AllSubtitlesWorker(QThread):
 class SettingsDialog(QDialog):
     FIELDS = [("movies_root", "电影目录"), ("tv_root", "剧集目录"), ("tmdb_api_key", "TMDB API Key（可选）"),
               ("omdb_api_key", "OMDb API Key（可选）"), ("assrt_token", "assrt Token（2.assrt.net 注册后在用户面板查看；不填则仅用 zimuku.org）"),
-              ("ai_port", "本地 AI 端口（字幕正则搜不到时用本地模型换词，默认 8099）")]
+              ("ai_port", "本地 AI 端口（字幕正则搜不到时用本地模型换词，默认 8099）"), ("ai_model", "本地 AI 模型名（8099 上）")]
     BOOL_FIELDS = [("verify_subtitles", "下载后验证同步"), ("auto_shift", "偏移可信时自动校准"),
                    ("ai_fallback", "正则搜不到时用本地 AI 换词（端口见上方）"), ("auto_posters", "扫描后自动下载缺失海报（烂番茄，免 Key）")]
     LANG_FIELDS = [("zh", "中文"), ("en", "英文"), ("dual", "中英双语")]
@@ -325,11 +354,12 @@ class FlowLayout(__import__("PySide6.QtWidgets").QtWidgets.QLayout):
         x, y, line_h = rect.x(), rect.y(), 0
         for item in self._items:
             hint = item.sizeHint()
+            # 先判断是否换行，再设几何：原来是先摆再换行，导致每行最后一项越界
+            if x > rect.x() and x + hint.width() > rect.right() + 1:
+                x = rect.x(); y += line_h + self._spacing; line_h = 0
             if not test_only: item.setGeometry(QRect(x, y, hint.width(), hint.height()))
             x += hint.width() + self._spacing
             line_h = max(line_h, hint.height())
-            if x - self._spacing > rect.right() + 1:
-                x = rect.x(); y += line_h + self._spacing; line_h = hint.height()
         return y + line_h - rect.y()
 
 class MainWindow(QMainWindow):
@@ -349,7 +379,9 @@ class MainWindow(QMainWindow):
                             ("🗑 删除", self.do_delete), ("⚙ 设置", self.do_settings)]:
             b = toolbar.addAction(label); b.triggered.connect(slot)
         self.search = QLineEdit(); self.search.setPlaceholderText("搜索标题 / 文件名 / 路径…")
-        self.search.textChanged.connect(self._rebuild_tree); toolbar.addWidget(self.search)
+        self._search_timer = QTimer(self); self._search_timer.setSingleShot(True); self._search_timer.setInterval(300)
+        self._search_timer.timeout.connect(self._rebuild_tree)
+        self.search.textChanged.connect(self._search_timer.start); toolbar.addWidget(self.search)  # 搜索防抖，避免每次击键全量重建树
         self.progress = QProgressBar(); self.progress.setVisible(False); toolbar.addWidget(self.progress)
 
         split = QSplitter(Qt.Orientation.Horizontal); self.setCentralWidget(split)
@@ -561,9 +593,8 @@ class MainWindow(QMainWindow):
         self.detail_layout.setContentsMargins(20, 20, 20, 20)
         self.detail_layout.setSpacing(10)
         # 海报卡：有图用图，无图用占位图（尺寸恒定 240×360）
-        if it.poster and Path(it.poster).is_file():
-            pix = QPixmap(it.poster).scaled(240, 360, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        else:
+        pix = poster_pixmap(it.poster, 240, 360) if (it.poster and Path(it.poster).is_file()) else None
+        if pix is None:
             pix = _placeholder_pixmap(it.display_title, it.year, 240, 360)
         frame = QLabel(); frame.setPixmap(pix); frame.setObjectName("posterFrame")
         frame.setAlignment(Qt.AlignmentFlag.AlignCenter); frame.setFixedSize(248, 368)
@@ -589,7 +620,7 @@ class MainWindow(QMainWindow):
         rows = [("文件", Path(it.path).name),
                 ("路径", it.path),
                 ("加入时间", it.added[:16].replace("T", " ") if it.added else "—"),
-                ("字幕", " / ".join(s["label"] for s in it.external_subs) or "无外部字幕"
+                ("字幕", (" / ".join(s["label"] for s in it.external_subs) or "无外部字幕")
                             + (f" · 内嵌 {', '.join(s.get('language','?') for s in it.embedded_subs)}" if it.embedded_subs else "")),
                 ("类型", ", ".join(it.genres) or "—")]
         for row, (k, val) in enumerate(rows):
@@ -647,7 +678,7 @@ class MainWindow(QMainWindow):
         wkr.finished.connect(self._on_scanned)
 
     def _on_scanned(self, items):
-        self.items = items; self._busy(False); self._rebuild_tree()
+        self.items = items; self._busy(bool(self._active_kinds)); self._rebuild_tree()
         self.log(f"扫描完成：{len(items)} 个媒体文件", "success")
         self.statusBar().showMessage(f"扫描完成：{len(items)} 个媒体文件")
         if self.settings.get("auto_posters", True):
@@ -664,13 +695,13 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(m); self.log(m, "info")
         wkr.progress.connect(_enrich_prog)
         def _enrich_done(n):
-            self._busy(False); self._rebuild_tree(); self._on_select()
+            self._busy(bool(self._active_kinds)); self._rebuild_tree(); self._on_select()
             self.log(f"元数据补全完成：{n} 项", "success")
             self.statusBar().showMessage(f"元数据补全完成：{n} 项")
         wkr.finished.connect(_enrich_done)
 
     def do_enrich(self):
-        sel = self._selected_items() or [i for i in self.items if not i.imdb_rating and not i.rt_score and not i.poster]
+        sel = self._selected_items() or [i for i in self.items if not i.poster or not i.title_cn]
         if not sel: QMessageBox.information(self, "补全元数据", "无可补全项"); return
         self._start_enrich(sel, "正在补全元数据…（免 Key：烂番茄评分 + 海报）")
 
@@ -687,7 +718,7 @@ class MainWindow(QMainWindow):
             self.log(m, level)
         wkr.progress.connect(_sub_prog)
         def _sub_done(a, b):
-            self._busy(False); self._rebuild_tree(); self._on_select()
+            self._busy(bool(self._active_kinds)); self._rebuild_tree(); self._on_select()
             self.log(f"字幕任务完成：处理 {a} 项", "success")
             self.statusBar().showMessage(f"字幕任务完成：处理 {a} 项")
         wkr.finished.connect(_sub_done)
@@ -717,7 +748,7 @@ class MainWindow(QMainWindow):
             self.log(m, level)
         wkr.progress.connect(_prog)
         def _done(a, ok):
-            self._busy(False); self._rebuild_tree(); self._on_select()
+            self._busy(bool(self._active_kinds)); self._rebuild_tree(); self._on_select()
             self.log(f"补全所有字幕完成：成功 {ok}/{a}", "success")
             self.statusBar().showMessage(f"补全所有字幕完成：成功 {ok}/{a}")
         wkr.finished.connect(_done)
@@ -730,18 +761,25 @@ class MainWindow(QMainWindow):
                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes: return
         dest = TRASH_DIR / datetime.now().strftime("%Y%m%d-%H%M%S"); dest.mkdir(parents=True, exist_ok=True)
         moved = 0
-        for it in sel:
+        for idx, it in enumerate(sel):
             src = Path(it.path)
             if not src.is_file(): continue
             try:
-                shutil.move(str(src), str(dest / src.name)); moved += 1
+                target = dest / src.name
+                if target.exists(): target = dest / f"{idx}-{src.name}"  # 同名文件不覆盖回收站已有内容
+                shutil.move(str(src), str(target)); moved += 1
                 for side in src.parent.iterdir():
-                    if side.is_file() and side != src and side.name.startswith(src.stem) and side.suffix.lower() in {".srt",".ass",".ssa",".sub",".idx",".vtt",".nfo",".sup",".pgs",".jpg",".png"}:
-                        try: shutil.move(str(side), str(dest / side.name))
+                    if side.is_file() and side != src and is_sidecar(src, side) \
+                            and side.suffix.lower() in {".srt",".ass",".ssa",".sub",".idx",".vtt",".nfo",".sup",".pgs",".jpg",".jpeg",".png",".webp"}:
+                        try:
+                            sdest = dest / side.name
+                            if sdest.exists(): sdest = dest / f"{idx}-{side.name}"
+                            shutil.move(str(side), str(sdest))
                         except Exception: pass
                 if src.parent.is_dir() and not any(src.parent.iterdir()):
                     try: src.parent.rmdir()
                     except OSError: pass
+                self.db.remove(str(src))  # 同时删 DB 缓存行
             except Exception as e: QMessageBox.warning(self, "删除失败", f"{src}\n{e}")
         self.items = [i for i in self.items if i not in sel]
         self._rebuild_tree()

@@ -14,13 +14,13 @@ TMDB_BASE = "https://api.themoviedb.org/3"
 IMG_BASE = "https://image.tmdb.org/t/p/w342"
 
 class MetadataEnricher:
-    def __init__(self, tmdb_key: str = "", omdb_key: str = "", cache_dir: str | Path = "~/.cache/nas-media-manager/posters"):
+    def __init__(self, tmdb_key: str = "", omdb_key: str = "", cache_dir: str | Path = "~/.cache/nas-media-manager/posters", log=print):
         self.tmdb_key = tmdb_key or os.environ.get("TMDB_API_KEY", "")
         self.omdb_key = omdb_key or os.environ.get("OMDB_API_KEY", "")
         self.cache_dir = Path(cache_dir).expanduser(); self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.session = requests.Session()
         self.session.headers["User-Agent"] = "NASMediaManager/0.1"
-        self.rt = RottenTomatoesClient(log=print)
+        self.rt = RottenTomatoesClient(log=log)
 
     @property
     def available(self) -> bool: return True  # RT 免 Key 始终可用
@@ -107,7 +107,10 @@ class MetadataEnricher:
         else:
             res = self._tmdb("search/tv", query=item.show_name or query, **({"first_air_date_year": year} if year else {}))
         results = res.get("results") or []
-        if not results: return item
+        if not results:
+            if not item.imdb_rating and item.nfo_rating: item.imdb_rating = item.nfo_rating
+            item.enriched = True
+            return item
         hit = results[0]
         item.tmdb_id = hit.get("id")
         item.imdb_id = item.imdb_id or item.nfo_imdb or ""

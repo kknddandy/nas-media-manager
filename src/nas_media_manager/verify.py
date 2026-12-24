@@ -8,7 +8,7 @@
    （best-baseline ≥ 0.12 且 best ≥ 0.5）→ 可自动校准（改写时间轴后复查结构）。
 """
 from __future__ import annotations
-import re, subprocess
+import os, re, subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -110,11 +110,12 @@ def best_offset(cues: list[Cue], speech: list[tuple[float, float]], max_shift: i
 
 def _shift_times(text: str, offset: float) -> str:
     def fmt_srt(h, m, s, ms):
-        t = max(0.0, h * 3600 + m * 60 + s + ms / 1000.0 + offset)
-        return f"{int(t // 3600):02d}:{int(t % 3600 // 60):02d}:{int(t % 60):02d},{int(round(t % 1 * 1000)):03d}"
+        # 先把总毫秒四舍五入再拆分，避免 t%1*1000 四舍五入到 1000 生成 ",1000" 非法时间
+        t_ms = max(0, round((h * 3600 + m * 60 + s + ms / 1000.0 + offset) * 1000))
+        return f"{t_ms // 3600000:02d}:{t_ms % 3600000 // 60000:02d}:{t_ms % 60000 // 1000:02d},{t_ms % 1000:03d}"
     def fmt_ass(h, m, s, cs):
-        t = max(0.0, h * 3600 + m * 60 + s + cs / 100.0 + offset)
-        return f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{int(t % 60):02d}.{int(round(t % 1 * 100)):02d}"
+        t_cs = max(0, round((h * 3600 + m * 60 + s + cs / 100.0 + offset) * 100))
+        return f"{t_cs // 360000}:{t_cs % 360000 // 6000:02d}:{t_cs % 6000 // 100:02d}.{t_cs % 100:02d}"
     def sub_srt(m):
         return f"{fmt_srt(*map(int, m.groups()[0:4]))} --> {fmt_srt(*map(int, m.groups()[4:8]))}"
     def sub_ass(m):
@@ -125,7 +126,9 @@ def _shift_times(text: str, offset: float) -> str:
 
 def shift_subtitle(path: str | Path, offset: float):
     p = Path(path)
-    p.write_text(_shift_times(p.read_text(encoding="utf-8", errors="ignore"), offset), encoding="utf-8")
+    tmp = p.with_suffix(p.suffix + ".tmp")  # 原子写入，中断不损坏字幕
+    tmp.write_text(_shift_times(p.read_text(encoding="utf-8", errors="ignore"), offset), encoding="utf-8")
+    os.replace(tmp, p)
 
 def verify_subtitle(video: str | Path, sub: str | Path, duration: float | None = None, lang: str = "") -> VerifyResult:
     res = VerifyResult()
@@ -173,11 +176,16 @@ def verify_and_adjust(video: str | Path, sub: str | Path, duration: float | None
     res = verify_subtitle(video, sub, duration, lang)
     if auto_shift and abs(res.offset) >= 3 and res.coverage - res.baseline_coverage >= 0.12 and res.coverage >= 0.5:
         try:
+            original = Path(sub).read_text(encoding="utf-8", errors="ignore")
             shift_subtitle(sub, res.offset)
-            res.adjusted = True
-            res.notes.append(f"已自动校准 {res.offset:+.0f}s")
-            res.status = "pass"
-            return res
+            if len(parse_cues(sub)) != res.cues:  # 校准后复查结构：条数异常则恢复原文件
+                Path(sub).write_text(original, encoding="utf-8")
+                res.notes.append("自动校准后解析条数异常，已恢复原文件")
+            else:
+                res.adjusted = True
+                res.notes.append(f"已自动校准 {res.offset:+.0f}s")
+                res.status = "pass"
+                return res
         except Exception as e:
             res.notes.append(f"自动校准失败: {e}")
     return res
