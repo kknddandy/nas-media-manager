@@ -500,8 +500,8 @@ class MainWindow(QMainWindow):
         self.items = items; self._busy(False); self._rebuild_tree()
         self.statusBar().showMessage(f"扫描完成：{len(items)} 个媒体文件")
         if self.settings.get("auto_posters", True):
-            missing = [i for i in self.items if not i.poster]
-            if missing: self._start_enrich(missing, f"扫描完成，自动补全 {len(missing)} 个缺失海报/评分…")
+            missing = [i for i in self.items if not i.poster or not i.title_cn]
+            if missing: self._start_enrich(missing, f"扫描完成，自动补全 {len(missing)} 个缺失海报/评分/中文名…")
 
     def _start_enrich(self, sel: list, msg: str):
         wkr = EnrichWorker(self.settings, self.db, sel)

@@ -25,6 +25,43 @@ class MetadataEnricher:
     @property
     def available(self) -> bool: return True  # RT 免 Key 始终可用
 
+    _zh_cache: dict = {}
+    _CN_RE = __import__("re").compile(r"^([\u4e00-\u9fff][\u4e00-\u9fff0-9：·\-—、（）() ]{1,29}?)(?=[\sA-Za-z0-9.《]|$)")
+    _ZH_NOISE = __import__("re").compile(r"字幕|双语|特效|国配|译本|合集|部曲|系列|修复|重制|蓝光|珍藏|简繁|内嵌|匹配")
+
+    def _zh_title_via_zimuku(self, item: MediaItem) -> str | None:
+        """英文标题在 zimuku 搜字幕，从候选字幕标题投票提取中文名（免 Key）。"""
+        query = item.title_en or item.show_name or ""
+        if not query: return None
+        ck = (query, item.year, item.kind)
+        if ck in self._zh_cache: return self._zh_cache[ck]
+        import re as _re
+        from .zimuku import ZimukuClient
+        name = None
+        try:
+            cands = ZimukuClient(log=lambda m: None).search(item)
+            votes: dict[str, int] = {}
+            def vote(run: str):
+                # 噪音词截断：取第一个噪音词之前的部分（「黑客帝国四部曲双语特效字幕」→「黑客帝国」）
+                m = self._ZH_NOISE.search(run)
+                if m: run = run[:m.start()]
+                run = run.strip(" ：·—、-（）()")
+                run = run.rstrip("一二三四五六七八九十1234567890 ")  # 「黑客帝国四部曲」截断后残留的序号
+                if 2 <= len(run) <= 15: votes[run] = votes.get(run, 0) + 1
+            for cd in cands:
+                t = cd.get("title", "")
+                for m in self._CN_RE.finditer(t): vote(m.group(1))
+                for m in _re.findall(r"[\u4e00-\u9fff][\u4e00-\u9fff0-9：·\-—、（）() ]{1,29}", t): vote(m)
+                for m in _re.findall(r"《([^》]{2,15})》", t): vote(m)
+            if votes:
+                # 票数优先，平票取短（噪音残留通常更长）
+                name = min(votes.items(), key=lambda kv: (-kv[1], len(kv[0])))[0]
+        except Exception:
+            pass
+        self._zh_cache[ck] = name
+        if name and not item.title_cn: item.title_cn = name
+        return name
+
     def _tmdb(self, endpoint: str, **params) -> dict:
         if not self.tmdb_key: return {}
         try:
@@ -54,6 +91,10 @@ class MetadataEnricher:
         # 1) 免 Key：Rotten Tomatoes Tomatometer
         try: self.rt.enrich(item)
         except Exception: pass
+        # 1b) 免 Key：中文名（zimuku 候选标题投票，文件名/NFO 没有中文时）
+        if not item.title_cn:
+            try: self._zh_title_via_zimuku(item)
+            except Exception: pass
         if not self.tmdb_key:
             if not item.imdb_rating and item.nfo_rating: item.imdb_rating = item.nfo_rating
             item.enriched = bool(item.rt_score or item.imdb_rating)
