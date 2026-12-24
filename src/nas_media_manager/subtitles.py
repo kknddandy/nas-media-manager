@@ -4,7 +4,7 @@
 （.zh.srt / .en.srt / .简体&英文.srt / .繁体&英文.srt），供 Kodi 直接识别。
 """
 from __future__ import annotations
-import os, re
+import os, re, threading
 from pathlib import Path
 from .assrt import AssrtClient
 from .match import candidate_match_score, extract_signature
@@ -13,6 +13,7 @@ from .verify import verify_and_adjust
 from .zimuku import ZimukuClient
 
 DUAL_RE = re.compile(r"(简体|繁体|中英|双语|chs?\s*[+&、]\s*eng?|eng?\s*[+&、]\s*chs?|chinese\s*&\s*english|dual)", re.I)
+_VERIFY_SEM = threading.BoundedSemaphore(2)  # ffmpeg silencedetect 并发上限 2，避免 4 线程验证打满 CPU 冻 UI
 
 def is_dual_text(text: str) -> bool: return bool(DUAL_RE.search(text or ""))
 
@@ -101,7 +102,8 @@ class SubtitleDownloader:
                 self.log(f"  ✓ {video.name} → {saved.name} [{cand['provider']}] 评分 {cand.get('rating', 0):g}/10 {cand.get('title','')[:60]}")
                 if self.verify_enabled:
                     try:
-                        res = verify_and_adjust(item.path, saved, item.duration_sec, cand.get("lang", ""), auto_shift=self.auto_shift)
+                        with _VERIFY_SEM:
+                            res = verify_and_adjust(item.path, saved, item.duration_sec, cand.get("lang", ""), auto_shift=self.auto_shift)
                         mark = {"pass": "✓ 同步验证通过", "warn": "⚠ 同步验证存疑", "fail": "✗ 同步验证失败"}.get(res.status, "验证未知")
                         self.log(f"    验证: {mark}（{res.cues} 条，偏移 {res.offset:+.0f}s，重叠率 {res.coverage:.0%}）" + (" — 已自动校准" if res.adjusted else ""))
                         for note in res.notes: self.log(f"      · {note}")

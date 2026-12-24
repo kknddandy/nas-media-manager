@@ -64,6 +64,7 @@ def _to_hex(s: str) -> str: return "".join("%02x" % ord(c) for c in s)
 CN_NUM = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二', '十三', '十四', '十五']
 
 _COOKIE_LOCK = threading.Lock()
+_REQUEST_LOCK = threading.Lock()  # 全局：同时只允许一条 zimuku 请求链（搜索/下载/验证码），避免多线程并发打爆站点
 
 class ZimukuClient:
     def __init__(self, base_url: str = "https://zimuku.org", cookie_file: str | Path | None = None, log=print,
@@ -113,13 +114,19 @@ class ZimukuClient:
         return bool(content) and b'class="verifyimg"' in content
 
     def _get(self, url: str, **kwargs) -> tuple[dict, bytes | None]:
-        try:
-            r = self.s.get(url, timeout=30, **kwargs)
-            if self._is_challenge(r.content) and self._verify(url, r):
-                r = self.s.get(url, timeout=30, **kwargs)
-            return r.headers, r.content
-        except Exception as e:
-            self.log(f"zimuku: 请求失败 {url}: {e}"); return {}, None
+        with _REQUEST_LOCK:
+            for attempt in range(2):  # 连接超时退避重试一次
+                try:
+                    r = self.s.get(url, timeout=30, **kwargs)
+                    if self._is_challenge(r.content) and self._verify(url, r):
+                        r = self.s.get(url, timeout=30, **kwargs)
+                    return r.headers, r.content
+                except Exception as e:
+                    self.log(f"zimuku: 请求失败 {url}: {e}")
+                    if attempt == 0:
+                        import time as _t; _t.sleep(2); continue
+                    return {}, None
+            return {}, None
 
     def _verify(self, url: str, first: requests.Response | None = None) -> bool:
         for attempt in range(self.verify_max_try):
