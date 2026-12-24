@@ -12,7 +12,7 @@
   取文件名，>1KB 才接受；zip/rar/tar 交给 archive.extract_best 挑最优成员。
 """
 from __future__ import annotations
-import base64, http.cookiejar, os, re, struct, threading, urllib.parse
+import base64, http.cookiejar, os, re, struct, threading, time, urllib.parse
 from pathlib import Path
 import requests
 from bs4 import BeautifulSoup
@@ -65,6 +65,16 @@ CN_NUM = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十', 
 
 _COOKIE_LOCK = threading.Lock()
 _REQUEST_LOCK = threading.Lock()  # 全局：同时只允许一条 zimuku 请求链（搜索/下载/验证码），避免多线程并发打爆站点
+# 熔断：一次逻辑请求（含重试）失败即认为 zimuku 不可达，暂停一段冷却时间（60s 起指数退避，封顶 600s）直接跳过，
+# 避免 1292 项批量任务里每项都等 30s 超时
+_BREAKER_LOCK = threading.Lock()
+_BREAKER = {"down_until": 0.0, "fails": 0, "cooldown": 60.0}
+_BREAKER_THRESHOLD = 1
+_BREAKER_COOLDOWN_MAX = 600.0
+
+def _breaker_open() -> bool:
+    with _BREAKER_LOCK:
+        return time.monotonic() < _BREAKER["down_until"]
 
 class ZimukuClient:
     def __init__(self, base_url: str = "https://zimuku.org", cookie_file: str | Path | None = None, log=print,
@@ -80,8 +90,9 @@ class ZimukuClient:
                                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
                                "Accept-Encoding": "gzip, deflate", "Connection": "Keep-Alive"})
         self.verify_max_try = 3
+        self._inited = False
+        self._breaker_logged = False
         self._load_cookies()
-        self._init_site()
 
     # ---- cookie 持久化 ----
     def _load_cookies(self):
@@ -104,28 +115,45 @@ class ZimukuClient:
         except Exception as e: self.log(f"zimuku: 保存 cookie 失败: {e}")
 
     def _init_site(self):
+        if self._inited: return
         init = f"{self.base}/?security_verify_data=313932302c31303830"
         for _ in range(2):
             _, body = self._get(init)
             if body is not None and not self._is_challenge(body): break
+        self._inited = True
 
     @staticmethod
     def _is_challenge(content: bytes | None) -> bool:
         return bool(content) and b'class="verifyimg"' in content
 
     def _get(self, url: str, **kwargs) -> tuple[dict, bytes | None]:
+        if _breaker_open():
+            return {}, None  # 熔断中：立即跳过，不再等 30s 超时
         with _REQUEST_LOCK:
+            if _breaker_open(): return {}, None
+            last_exc = None
             for attempt in range(2):  # 连接超时退避重试一次
                 try:
-                    r = self.s.get(url, timeout=30, **kwargs)
+                    r = self.s.get(url, timeout=(10, 30), **kwargs)
                     if self._is_challenge(r.content) and self._verify(url, r):
-                        r = self.s.get(url, timeout=30, **kwargs)
+                        r = self.s.get(url, timeout=(10, 30), **kwargs)
+                    with _BREAKER_LOCK:
+                        _BREAKER["fails"] = 0; _BREAKER["down_until"] = 0.0; _BREAKER["cooldown"] = 60.0
                     return r.headers, r.content
                 except Exception as e:
-                    self.log(f"zimuku: 请求失败 {url}: {e}")
+                    last_exc = e
                     if attempt == 0:
-                        import time as _t; _t.sleep(2); continue
-                    return {}, None
+                        time.sleep(2); continue
+            with _BREAKER_LOCK:
+                _BREAKER["fails"] += 1
+                if _BREAKER["fails"] >= _BREAKER_THRESHOLD:
+                    cd = _BREAKER["cooldown"]
+                    _BREAKER["down_until"] = time.monotonic() + cd
+                    _BREAKER["cooldown"] = min(cd * 2, _BREAKER_COOLDOWN_MAX)
+            if not self._breaker_logged:
+                self._breaker_logged = True
+                self.log(f"zimuku: 连接失败（{type(last_exc).__name__}），暂停使用 zimuku 一段时间（60s 起指数退避），自动改用其他源")
+            self.log(f"zimuku: 请求失败 {url}: {last_exc}")
             return {}, None
 
     def _verify(self, url: str, first: requests.Response | None = None) -> bool:
@@ -251,6 +279,8 @@ class ZimukuClient:
 
     def search(self, item: MediaItem) -> list[dict]:
         from .match import extract_signature
+        if _breaker_open(): return []
+        self._init_site()
         self._last_item = item
         sig = extract_signature(item)
         queries = self._queries(item, sig)
@@ -288,6 +318,7 @@ class ZimukuClient:
 
     # ---- 下载 ----
     def download(self, cand: dict, dest: Path) -> Path:
+        self._init_site()
         _, data = self._get(cand["id"])
         soup = BeautifulSoup(data or b"", "html.parser")
         dl = soup.find("li", class_="dlsub")
