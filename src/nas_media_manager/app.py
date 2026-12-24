@@ -26,7 +26,7 @@ TRASH_DIR = Path("~/.local/share/nas-media-manager/trash").expanduser()
 DEFAULT_SETTINGS = {"movies_root": "/mnt/NAS/Movies", "tv_root": "/mnt/NAS/TV Shows",
                     "tmdb_api_key": "", "omdb_api_key": "", "assrt_token": "",
                     "verify_subtitles": True, "auto_shift": True, "ai_fallback": True,
-                    "auto_posters": True, "ai_port": 8099}
+                    "auto_posters": True, "ai_port": 8099, "subtitle_languages": ["zh", "dual"]}
 
 def load_settings() -> dict:
     s = dict(DEFAULT_SETTINGS)
@@ -209,19 +209,66 @@ class SubtitleWorker(QThread):
         try: return int(self.settings.get("ai_port") or 8099)
         except (TypeError, ValueError): return 8099
     def run(self):
+        from nas_media_manager.scanner import find_external_subs
         dl = SubtitleDownloader(self.settings.get("assrt_token", ""), log=self.progress.emit,
                                 verify=bool(self.settings.get("verify_subtitles", True)),
                                 auto_shift=bool(self.settings.get("auto_shift", True)),
                                 ai_fallback=bool(self.settings.get("ai_fallback", True)),
-                                ai_port=self._ai_port())
+                                ai_port=self._ai_port(),
+                                subtitle_languages=self.settings.get("subtitle_languages"))
         ok = 0
         for it in self.items:
             if self.cancelled: break
             self.progress.emit(f"字幕: {Path(it.path).name[:60]}")
             try:
-                self.progress.emit(f"  → {dl.download_for(it)}")
+                res = dl.download_for(it)
+                self.progress.emit(f"  → {res}")
+                if os.path.exists(res):  # 已保存（解压后 .srt/.ass）→ 刷新字幕探测，列表立刻更新
+                    try: it.external_subs = find_external_subs(Path(it.path))
+                    except Exception: pass
                 ok += 1
             except Exception as e: self.progress.emit(f"  ✗ {e}")
+        self.finished.emit(len(self.items), ok)
+
+class AllSubtitlesWorker(QThread):
+    """补全所有字幕：对缺偏好语言字幕的全部条目 4 线程并行下载（同单独下载流程）。"""
+    progress = Signal(str); finished = Signal(int, int)
+    def __init__(self, settings, items): super().__init__(); self.settings, self.items = settings, items; self.cancelled = False
+    def request_cancel(self): self.cancelled = True
+    def _make_dl(self, log):
+        return SubtitleDownloader(self.settings.get("assrt_token", ""), log=log,
+                                  verify=bool(self.settings.get("verify_subtitles", True)),
+                                  auto_shift=bool(self.settings.get("auto_shift", True)),
+                                  ai_fallback=bool(self.settings.get("ai_fallback", True)),
+                                  ai_port=self._ai_port(self.settings),
+                                  subtitle_languages=self.settings.get("subtitle_languages"))
+    @staticmethod
+    def _ai_port(settings):
+        try: return int(settings.get("ai_port") or 8099)
+        except (TypeError, ValueError): return 8099
+    def run(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from nas_media_manager.scanner import find_external_subs
+        local = threading.local()
+        def _one(it):
+            if self.cancelled: return (it, "已取消")
+            if not hasattr(local, "dl"): local.dl = self._make_dl(self.progress.emit)
+            try:
+                res = local.dl.download_for(it)
+                if os.path.exists(res):
+                    try: it.external_subs = find_external_subs(Path(it.path))
+                    except Exception: pass
+                return (it, res)
+            except Exception as e: return (it, f"✗ {e}")
+        ok = 0; done = 0
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futures = [ex.submit(_one, it) for it in self.items]
+            from concurrent.futures import as_completed
+            for fut in as_completed(futures):
+                it, res = fut.result(); done += 1
+                if res and os.path.exists(res): ok += 1
+                self.progress.emit(f"[{done}/{len(self.items)}] {Path(it.path).name[:50]} → {res}")
         self.finished.emit(len(self.items), ok)
 
 # ---------- 设置对话框 ----------
@@ -230,7 +277,8 @@ class SettingsDialog(QDialog):
               ("omdb_api_key", "OMDb API Key（可选）"), ("assrt_token", "assrt Token（2.assrt.net 注册后在用户面板查看；不填则仅用 zimuku.org）"),
               ("ai_port", "本地 AI 端口（字幕正则搜不到时用本地模型换词，默认 8099）")]
     BOOL_FIELDS = [("verify_subtitles", "下载后验证同步"), ("auto_shift", "偏移可信时自动校准"),
-                   ("ai_fallback", "正则搜不到时用 8099 本地 AI 换词"), ("auto_posters", "扫描后自动下载缺失海报（烂番茄，免 Key）")]
+                   ("ai_fallback", "正则搜不到时用本地 AI 换词（端口见上方）"), ("auto_posters", "扫描后自动下载缺失海报（烂番茄，免 Key）")]
+    LANG_FIELDS = [("zh", "中文"), ("en", "英文"), ("dual", "中英双语")]
     def __init__(self, parent, settings):
         super().__init__(parent); self.setWindowTitle("设置"); self.settings = dict(settings)
         form = QFormLayout(self); self.inputs = {}; self.checks = {}
@@ -242,12 +290,23 @@ class SettingsDialog(QDialog):
             cb = __import__("PySide6.QtWidgets").QtWidgets.QCheckBox(label)
             cb.setChecked(bool(self.settings.get(key, True)))
             self.checks[key] = cb; form.addRow("", cb)
+        # 字幕语言偏好：中文 / 英文 / 中英双语（可多选，默认中文+双语）
+        saved_langs = set(self.settings.get("subtitle_languages") or ["zh", "dual"])
+        self.lang_checks = {}
+        lang_row = __import__("PySide6.QtWidgets").QtWidgets.QHBoxLayout()
+        for key, label in self.LANG_FIELDS:
+            cb = __import__("PySide6.QtWidgets").QtWidgets.QCheckBox(label)
+            cb.setChecked(key in saved_langs)
+            self.lang_checks[key] = cb; lang_row.addWidget(cb)
+        lang_row.addStretch()
+        form.addRow("字幕语言", lang_row)
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(self.accept); btns.rejected.connect(self.reject)
         form.addRow(btns)
     def accept(self):
         for k, e in self.inputs.items(): self.settings[k] = e.text().strip()
         for k, cb in self.checks.items(): self.settings[k] = cb.isChecked()
+        self.settings["subtitle_languages"] = [k for k, cb in self.lang_checks.items() if cb.isChecked()]
         super().accept()
 
 # ---------- 主窗口 ----------
@@ -292,8 +351,8 @@ class MainWindow(QMainWindow):
     def _build_ui(self):
         toolbar = QToolBar("主工具栏"); self.addToolBar(toolbar)
         for label, slot in [("🔄 扫描 / 刷新", self.do_scan), ("⭐ 补全元数据", self.do_enrich),
-                            ("💬 下载字幕", self.do_subtitles), ("🗑 删除", self.do_delete),
-                            ("⚙ 设置", self.do_settings)]:
+                            ("💬 下载字幕", self.do_subtitles), ("🎬 补全所有字幕", self.do_all_subtitles),
+                            ("🗑 删除", self.do_delete), ("⚙ 设置", self.do_settings)]:
             b = toolbar.addAction(label); b.triggered.connect(slot)
         self.search = QLineEdit(); self.search.setPlaceholderText("搜索标题 / 文件名 / 路径…")
         self.search.textChanged.connect(self._rebuild_tree); toolbar.addWidget(self.search)
@@ -638,6 +697,31 @@ class MainWindow(QMainWindow):
             self.log(f"字幕任务完成：处理 {a} 项", "success")
             self.statusBar().showMessage(f"字幕任务完成：处理 {a} 项")
         wkr.finished.connect(_sub_done)
+
+    def do_all_subtitles(self):
+        """补全所有字幕：4 线程并行处理全部缺偏好语言字幕的条目。"""
+        from nas_media_manager.subtitles import needs_subtitle
+        if not self.items:
+            QMessageBox.information(self, "补全所有字幕", "请先扫描媒体库"); return
+        prefs = self.settings.get("subtitle_languages") or ["zh", "dual"]
+        todo = [i for i in self.items if needs_subtitle(i, prefs)]
+        if not todo:
+            self.log("全部条目已有符合偏好的字幕，无需补全", "info")
+            QMessageBox.information(self, "补全所有字幕", "全部条目已有符合偏好的字幕"); return
+        wkr = AllSubtitlesWorker(self.settings, todo)
+        if not self._launch(wkr, "补全所有字幕"): return
+        self._busy(True, f"正在补全所有字幕…（{len(todo)} 项，4 线程并行）")
+        self.log(f"开始补全所有字幕：{len(todo)} 项（偏好：{'/'.join(prefs)}，4 线程并行）", "info")
+        def _prog(m):
+            self.statusBar().showMessage(m)
+            level = "success" if any(k in m for k in ("✓", "成功", "已保存")) else ("error" if any(k in m for k in ("✗", "失败", "未找到")) else "info")
+            self.log(m, level)
+        wkr.progress.connect(_prog)
+        def _done(a, ok):
+            self._busy(False); self._rebuild_tree(); self._on_select()
+            self.log(f"补全所有字幕完成：成功 {ok}/{a}", "success")
+            self.statusBar().showMessage(f"补全所有字幕完成：成功 {ok}/{a}")
+        wkr.finished.connect(_done)
 
     def do_delete(self):
         sel = self._selected_items()

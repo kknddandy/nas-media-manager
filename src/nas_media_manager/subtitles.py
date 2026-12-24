@@ -38,12 +38,33 @@ def rank_candidates(candidates: list[dict], item: MediaItem | None = None) -> li
                 candidate_match_score(c, sig)[0] if sig is not None else 0)
     return sorted(candidates, key=key, reverse=True)
 
+_ZH_LANGS = ("zh", "chs", "cht", "chi", "cn")
+_EN_LANGS = ("en", "eng", "english")
+_TIER_OF = {"dual": 3, "zh": 2, "en": 1}
+
+def missing_languages(item: MediaItem, prefs) -> set[str]:
+    """偏好语言中尚未满足的集合（双语可同时满足中文与英文）。"""
+    prefs = set(prefs or ["zh", "dual"])
+    subs = item.external_subs or []
+    has_dual = any(s.get("dual") for s in subs)
+    has_zh = has_dual or any(s.get("lang") in _ZH_LANGS for s in subs)
+    has_en = has_dual or any(s.get("lang") in _EN_LANGS for s in subs)
+    missing = set()
+    if "zh" in prefs and not has_zh: missing.add("zh")
+    if "en" in prefs and not has_en: missing.add("en")
+    if "dual" in prefs and not has_dual: missing.add("dual")
+    return missing
+
+def needs_subtitle(item: MediaItem, prefs) -> bool:
+    return bool(missing_languages(item, prefs))
+
 class SubtitleDownloader:
     def __init__(self, assrt_token: str = "", zimuku_cookie_file: str | None = None,
                  log=print, verify: bool = True, auto_shift: bool = True, ai_fallback: bool = True,
-                 ai_port: int = 8099):
+                 ai_port: int = 8099, subtitle_languages=None):
         self.log = log
         self.verify_enabled, self.auto_shift = verify, auto_shift
+        self.prefs = set(subtitle_languages) if subtitle_languages else {"zh", "dual"}
         self.zimuku = ZimukuClient(cookie_file=zimuku_cookie_file or os.path.expanduser("~/.cache/nas-media-manager/zimuku_cookies.txt"), log=log, ai_fallback=ai_fallback, ai_port=ai_port)
         self.assrt = AssrtClient(assrt_token, log=log)
 
@@ -60,8 +81,9 @@ class SubtitleDownloader:
 
     def download_for(self, item: MediaItem) -> str:
         video = Path(item.path)
-        if any(s.get("dual") for s in item.external_subs): return "已有双语字幕"
-        if any(s.get("lang") in ("zh", "chs", "cht", "chi", "cn") for s in item.external_subs): return "已有中文字幕"
+        missing = missing_languages(item, self.prefs)
+        if not missing: return "已有符合偏好字幕"
+        desired_tiers = {_TIER_OF[k] for k in self.prefs if k in _TIER_OF}
         candidates: list[dict] = []
         try: candidates += self.zimuku.search(item)
         except Exception as e: self.log(f"zimuku 搜索失败: {e}")
@@ -71,7 +93,7 @@ class SubtitleDownloader:
         else:
             self.log("assrt 未配置 token（设置页填写），仅使用 zimuku")
         for cand in rank_candidates(candidates, item):
-            if candidate_score(cand)[0] == 0: continue
+            if candidate_score(cand)[0] not in desired_tiers: continue  # 只下偏好语言
             dest = self._dest_name(video, cand)
             if dest.exists(): return f"已存在: {dest.name}"
             try:
