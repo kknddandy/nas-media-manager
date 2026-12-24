@@ -13,7 +13,7 @@ from .verify import verify_and_adjust
 from .zimuku import ZimukuClient
 
 DUAL_RE = re.compile(r"(简体|繁体|中英|双语|chs?\s*[+&、]\s*eng?|eng?\s*[+&、]\s*chs?|chinese\s*&\s*english|dual)", re.I)
-_VERIFY_SEM = threading.BoundedSemaphore(2)  # ffmpeg silencedetect 并发上限 2，避免 4 线程验证打满 CPU 冻 UI
+_VERIFY_SEM = threading.BoundedSemaphore(1)  # ffmpeg silencedetect 串行，避免全片扫描并发打满 CPU 冻 UI
 
 def is_dual_text(text: str) -> bool: return bool(DUAL_RE.search(text or ""))
 

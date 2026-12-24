@@ -231,7 +231,8 @@ class SubtitleWorker(QThread):
         self.finished.emit(len(self.items), ok)
 
 class AllSubtitlesWorker(QThread):
-    """补全所有字幕：对缺偏好语言字幕的全部条目 4 线程并行下载（同单独下载流程）。"""
+    """补全所有字幕：串行处理，与单独下载完全同一流程（zimuku 不再并发）。
+    后台任务之间的并行靠 _launch 按类型互斥保证（扫描/补全/字幕可同时跑），不靠线程池。"""
     progress = Signal(str); finished = Signal(int, int)
     def __init__(self, settings, items): super().__init__(); self.settings, self.items = settings, items; self.cancelled = False
     def request_cancel(self): self.cancelled = True
@@ -247,29 +248,22 @@ class AllSubtitlesWorker(QThread):
         try: return int(settings.get("ai_port") or 8099)
         except (TypeError, ValueError): return 8099
     def run(self):
-        import threading
-        from concurrent.futures import ThreadPoolExecutor
         from nas_media_manager.scanner import find_external_subs
-        local = threading.local()
-        def _one(it):
-            if self.cancelled: return (it, "已取消")
-            if not hasattr(local, "dl"): local.dl = self._make_dl(self.progress.emit)
+        dl = self._make_dl(self.progress.emit)
+        ok = 0; done = 0
+        for it in self.items:
+            if self.cancelled: break
+            done += 1
             try:
-                res = local.dl.download_for(it)
-                if os.path.exists(res):
+                res = dl.download_for(it)
+                if os.path.exists(res):  # 已保存（解压后 .srt/.ass）→ 刷新字幕探测
                     try: it.external_subs = find_external_subs(Path(it.path))
                     except Exception: pass
-                return (it, res)
-            except Exception as e: return (it, f"✗ {e}")
-        ok = 0; done = 0
-        with ThreadPoolExecutor(max_workers=4) as ex:
-            futures = [ex.submit(_one, it) for it in self.items]
-            from concurrent.futures import as_completed
-            for fut in as_completed(futures):
-                it, res = fut.result(); done += 1
                 if res and os.path.exists(res): ok += 1
                 self.progress.emit(f"[{done}/{len(self.items)}] {Path(it.path).name[:50]} → {res}")
-        self.finished.emit(len(self.items), ok)
+            except Exception as e:
+                self.progress.emit(f"[{done}/{len(self.items)}] {Path(it.path).name[:50]} → ✗ {e}")
+        self.finished.emit(done, ok)
 
 # ---------- 设置对话框 ----------
 class SettingsDialog(QDialog):
@@ -632,9 +626,9 @@ class MainWindow(QMainWindow):
         if self._workers:
             for w in list(self._workers):
                 w.request_cancel()
-            # 单条目补全最长约 30s（RT 超时 + zimuku 验证码），等 45s 让当前条目收尾落盘
+            # 单条字幕/补全链最长约 60-90s（多次 zimuku 请求 + ffmpeg 验证），等 90s 让当前条目收尾落盘
             for w in list(self._workers):
-                w.wait(45000)
+                w.wait(90000)
             if any(w.isRunning() for w in self._workers):
                 event.ignore()
                 self.statusBar().showMessage("正在取消任务（已完成部分已保存），请稍后再关闭…")
@@ -699,10 +693,15 @@ class MainWindow(QMainWindow):
         wkr.finished.connect(_sub_done)
 
     def do_all_subtitles(self):
-        """补全所有字幕：4 线程并行处理全部缺偏好语言字幕的条目。"""
+        """补全所有字幕：串行处理全部缺偏好语言字幕的条目（与单独下载同一流程）。"""
         from nas_media_manager.subtitles import needs_subtitle
+        from nas_media_manager.zimuku import _breaker_open
         if not self.items:
             QMessageBox.information(self, "补全所有字幕", "请先扫描媒体库"); return
+        if _breaker_open() and not self.settings.get("assrt_token"):
+            QMessageBox.warning(self, "补全所有字幕",
+                "zimuku 暂不可达，且未配置 assrt token。\n请在设置中填写 assrt token，或等待 zimuku 恢复后再试。")
+            return
         prefs = self.settings.get("subtitle_languages") or ["zh", "dual"]
         todo = [i for i in self.items if needs_subtitle(i, prefs)]
         if not todo:
@@ -710,8 +709,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "补全所有字幕", "全部条目已有符合偏好的字幕"); return
         wkr = AllSubtitlesWorker(self.settings, todo)
         if not self._launch(wkr, "补全所有字幕"): return
-        self._busy(True, f"正在补全所有字幕…（{len(todo)} 项，4 线程并行）")
-        self.log(f"开始补全所有字幕：{len(todo)} 项（偏好：{'/'.join(prefs)}，4 线程并行）", "info")
+        self._busy(True, f"正在补全所有字幕…（{len(todo)} 项，串行处理）")
+        self.log(f"开始补全所有字幕：{len(todo)} 项（偏好：{'/'.join(prefs)}，串行处理）", "info")
         def _prog(m):
             self.statusBar().showMessage(m)
             level = "success" if any(k in m for k in ("✓", "成功", "已保存")) else ("error" if any(k in m for k in ("✗", "失败", "未找到")) else "info")
