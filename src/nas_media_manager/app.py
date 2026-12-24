@@ -26,7 +26,7 @@ TRASH_DIR = Path("~/.local/share/nas-media-manager/trash").expanduser()
 DEFAULT_SETTINGS = {"movies_root": "/mnt/NAS/Movies", "tv_root": "/mnt/NAS/TV Shows",
                     "tmdb_api_key": "", "omdb_api_key": "", "assrt_token": "",
                     "verify_subtitles": True, "auto_shift": True, "ai_fallback": True,
-                    "auto_posters": True}
+                    "auto_posters": True, "ai_port": 8099}
 
 def load_settings() -> dict:
     s = dict(DEFAULT_SETTINGS)
@@ -205,11 +205,15 @@ class SubtitleWorker(QThread):
     progress = Signal(str); finished = Signal(int, int)
     def __init__(self, settings, items): super().__init__(); self.settings, self.items = settings, items; self.cancelled = False
     def request_cancel(self): self.cancelled = True
+    def _ai_port(self):
+        try: return int(self.settings.get("ai_port") or 8099)
+        except (TypeError, ValueError): return 8099
     def run(self):
         dl = SubtitleDownloader(self.settings.get("assrt_token", ""), log=self.progress.emit,
                                 verify=bool(self.settings.get("verify_subtitles", True)),
                                 auto_shift=bool(self.settings.get("auto_shift", True)),
-                                ai_fallback=bool(self.settings.get("ai_fallback", True)))
+                                ai_fallback=bool(self.settings.get("ai_fallback", True)),
+                                ai_port=self._ai_port())
         ok = 0
         for it in self.items:
             if self.cancelled: break
@@ -223,14 +227,15 @@ class SubtitleWorker(QThread):
 # ---------- 设置对话框 ----------
 class SettingsDialog(QDialog):
     FIELDS = [("movies_root", "电影目录"), ("tv_root", "剧集目录"), ("tmdb_api_key", "TMDB API Key（可选）"),
-              ("omdb_api_key", "OMDb API Key（可选）"), ("assrt_token", "assrt Token（2.assrt.net 注册后在用户面板查看；不填则仅用 zimuku.org）")]
+              ("omdb_api_key", "OMDb API Key（可选）"), ("assrt_token", "assrt Token（2.assrt.net 注册后在用户面板查看；不填则仅用 zimuku.org）"),
+              ("ai_port", "本地 AI 端口（字幕正则搜不到时用本地模型换词，默认 8099）")]
     BOOL_FIELDS = [("verify_subtitles", "下载后验证同步"), ("auto_shift", "偏移可信时自动校准"),
                    ("ai_fallback", "正则搜不到时用 8099 本地 AI 换词"), ("auto_posters", "扫描后自动下载缺失海报（烂番茄，免 Key）")]
     def __init__(self, parent, settings):
         super().__init__(parent); self.setWindowTitle("设置"); self.settings = dict(settings)
         form = QFormLayout(self); self.inputs = {}; self.checks = {}
         for key, label in self.FIELDS:
-            e = QLineEdit(self.settings.get(key, ""))
+            e = QLineEdit(str(self.settings.get(key, "")))
             if "password" in key: e.setEchoMode(QLineEdit.EchoMode.Password)
             self.inputs[key] = e; form.addRow(label, e)
         for key, label in self.BOOL_FIELDS:

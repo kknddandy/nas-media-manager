@@ -40,10 +40,11 @@ def rank_candidates(candidates: list[dict], item: MediaItem | None = None) -> li
 
 class SubtitleDownloader:
     def __init__(self, assrt_token: str = "", zimuku_cookie_file: str | None = None,
-                 log=print, verify: bool = True, auto_shift: bool = True, ai_fallback: bool = True):
+                 log=print, verify: bool = True, auto_shift: bool = True, ai_fallback: bool = True,
+                 ai_port: int = 8099):
         self.log = log
         self.verify_enabled, self.auto_shift = verify, auto_shift
-        self.zimuku = ZimukuClient(cookie_file=zimuku_cookie_file or os.path.expanduser("~/.cache/nas-media-manager/zimuku_cookies.txt"), log=log, ai_fallback=ai_fallback)
+        self.zimuku = ZimukuClient(cookie_file=zimuku_cookie_file or os.path.expanduser("~/.cache/nas-media-manager/zimuku_cookies.txt"), log=log, ai_fallback=ai_fallback, ai_port=ai_port)
         self.assrt = AssrtClient(assrt_token, log=log)
 
     def _dest_name(self, video: Path, cand: dict) -> Path:

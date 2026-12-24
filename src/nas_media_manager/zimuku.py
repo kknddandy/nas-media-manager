@@ -67,10 +67,11 @@ _COOKIE_LOCK = threading.Lock()
 
 class ZimukuClient:
     def __init__(self, base_url: str = "https://zimuku.org", cookie_file: str | Path | None = None, log=print,
-                 ai_fallback: bool = True):
+                 ai_fallback: bool = True, ai_port: int = 8099):
         self.base = base_url.rstrip("/")
         self.log = log
         self.ai_fallback = ai_fallback
+        self.ai_port = ai_port
         self.cookie_file = Path(cookie_file).expanduser() if cookie_file else None
         self.s = requests.Session()
         self.s.headers.update({"User-Agent": "Mozilla/5.0 (compatible; MSIE 10.0; Windows NT 6.1; Trident/6.0)",
@@ -259,7 +260,7 @@ class ZimukuClient:
         if out: return out
         if self.ai_fallback:  # 正则查询全空 → 本地 AI 换词重试（电影与剧集共用）
             from .ai_query import suggest_queries
-            for q in suggest_queries(item, log=self.log):
+            for q in suggest_queries(item, base_url=f"http://127.0.0.1:{self.ai_port}", log=self.log):
                 if q not in queries:
                     hits = self._search_query(q)
                     if hits: return hits
