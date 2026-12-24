@@ -194,8 +194,11 @@ class EnrichWorker(QThread):
         for idx, it in enumerate(self.items, 1):
             if self.cancelled: break
             self.progress.emit(f"补全元数据 {idx}/{len(self.items)}: {Path(it.path).name[:50]}")
-            try: en.enrich(it); self.db.put_enriched(it); done += 1
+            try: en.enrich(it)
             except Exception: traceback.print_exc()
+            try: self.db.put_enriched(it)  # 每条完成即落盘（含失败标记 enriched_at，下次不再自动重补）
+            except Exception: traceback.print_exc()
+            done += 1
         self.finished.emit(done)
 
 class SubtitleWorker(QThread):
@@ -532,11 +535,12 @@ class MainWindow(QMainWindow):
         if self._workers:
             for w in list(self._workers):
                 w.request_cancel()
+            # 单条目补全最长约 30s（RT 超时 + zimuku 验证码），等 45s 让当前条目收尾落盘
             for w in list(self._workers):
-                w.wait(15000)
+                w.wait(45000)
             if any(w.isRunning() for w in self._workers):
                 event.ignore()
-                self.statusBar().showMessage("正在取消任务，请稍后再关闭…")
+                self.statusBar().showMessage("正在取消任务（已完成部分已保存），请稍后再关闭…")
                 return
         super().closeEvent(event)
 
@@ -552,7 +556,9 @@ class MainWindow(QMainWindow):
         self.items = items; self._busy(False); self._rebuild_tree()
         self.statusBar().showMessage(f"扫描完成：{len(items)} 个媒体文件")
         if self.settings.get("auto_posters", True):
-            missing = [i for i in self.items if not i.poster or not i.title_cn]
+            # 只自动补从未尝试过的条目（enriched_at 未设置）：已尝试但没拿到海报/中文名的不再重复跑
+            done = self.db.enriched_paths()
+            missing = [i for i in self.items if (not i.poster or not i.title_cn) and i.path not in done]
             if missing: self._start_enrich(missing, f"扫描完成，自动补全 {len(missing)} 个缺失海报/评分/中文名…")
 
     def _start_enrich(self, sel: list, msg: str):
