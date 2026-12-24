@@ -298,6 +298,9 @@ class MainWindow(QMainWindow):
             self.tree.setColumnWidth(col, width)
         self.tree.setIconSize(QSize(48, 68))
         self.tree.setUniformRowHeights(True)  # 所有行强制等高，不再因图标缺失塌陷
+        self.tree.header().setSortIndicatorShown(True)
+        self._sort_col, self._sort_order = 5, "desc"  # 默认：加入时间降序
+        self.tree.header().sectionClicked.connect(self._on_header_sort)
         self.tree.itemClicked.connect(self._on_select); self.tree.itemSelectionChanged.connect(self._on_select)
         self.tree.setAlternatingRowColors(True); split.addWidget(self.tree)
         self.detail = QWidget(); self.detail_layout = QVBoxLayout(self.detail)
@@ -389,7 +392,43 @@ class MainWindow(QMainWindow):
                 sn_node = self._group(s_node, f"第 {sn} 季" if sn else "未分季")
                 for it in seasons[sn]: sn_node.addChild(self._leaf(it))
         self.tree.expandAll()
+        self._apply_sort()
         self.statusBar().showMessage(f"电影 {len(movies)} · 剧集 {len(tv)} · 共 {len(self.items)} 个媒体文件")
+
+    def _on_header_sort(self, col: int):
+        if col == self._sort_col:
+            self._sort_order = "asc" if self._sort_order == "desc" else "desc"
+        else:
+            self._sort_col, self._sort_order = col, ("desc" if col == 5 else "asc")
+        self.tree.header().setSortIndicator(self._sort_col, Qt.SortOrder.DescendingOrder if self._sort_order == "desc" else Qt.SortOrder.AscendingOrder)
+        self._apply_sort()
+
+    def _sort_key(self, node, col: int):
+        v = node.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(v, MediaItem):
+            return [v.title_cn or v.title_en or "", v.title_en or "", " · ".join(build_tags(v)),
+                    float(v.size or 0), float(v.imdb_rating or v.rt_score or 0), v.added or ""][col]
+        # 分组：按组内聚合值排
+        leaves = []
+        def walk(n):
+            for i in range(n.childCount()):
+                c = n.child(i)
+                if isinstance(c.data(0, Qt.ItemDataRole.UserRole), MediaItem): leaves.append(c.data(0, Qt.ItemDataRole.UserRole))
+                else: walk(c)
+        walk(node)
+        return [node.text(0), "", "", sum(float(x.size or 0) for x in leaves),
+                max([float(x.imdb_rating or x.rt_score or 0) for x in leaves], default=0.0),
+                max([x.added for x in leaves if x.added], default="")][col]
+
+    def _apply_sort(self):
+        def sort_node(node):
+            for i in range(node.childCount()): sort_node(node.child(i))
+            kids = [node.child(i) for i in range(node.childCount())]
+            if not kids: return
+            kids.sort(key=lambda c: self._sort_key(c, self._sort_col), reverse=(self._sort_order == "desc"))
+            for c in kids: node.removeChild(c)
+            for c in kids: node.addChild(c)
+        for i in range(self.tree.topLevelItemCount()): sort_node(self.tree.topLevelItem(i))
 
     def _selected_items(self) -> list[MediaItem]:
         out = []
