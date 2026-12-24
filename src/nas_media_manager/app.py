@@ -12,7 +12,7 @@ from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QLinearGradient, QPainte
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTreeWidget, QTreeWidgetItem, QLabel, QPushButton, QLineEdit, QDialog, QFormLayout,
     QMessageBox, QSplitter, QScrollArea, QFrame, QProgressBar, QStatusBar, QToolBar,
-    QSizePolicy, QDialogButtonBox, QAbstractItemView)
+    QSizePolicy, QDialogButtonBox, QAbstractItemView, QDockWidget, QPlainTextEdit, QCheckBox)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from nas_media_manager.scanner import (MediaItem, VIDEO_EXTS, build_item, parse_year, parse_title,
@@ -312,6 +312,39 @@ class MainWindow(QMainWindow):
         scroll = QScrollArea(); scroll.setWidget(self.detail); scroll.setWidgetResizable(True)
         split.addWidget(scroll); split.setStretchFactor(0, 3); split.setStretchFactor(1, 2)
         split.setSizes([950, 550])
+        self._build_log_dock()
+
+    def _build_log_dock(self):
+        """消息中心：底部面板，实时显示后台任务日志（带时间戳与状态色）。"""
+        dock = QDockWidget("💬 消息中心", self)
+        dock.setAllowedAreas(Qt.DockWidgetArea.BottomDockWidgetArea)
+        panel = QWidget(); layout = QVBoxLayout(panel)
+        bar = QHBoxLayout()
+        self._log_autoscroll = QCheckBox("自动滚动"); self._log_autoscroll.setChecked(True)
+        clear_btn = QPushButton("清空"); clear_btn.clicked.connect(lambda: self.log_view.clear())
+        bar.addWidget(self._log_autoscroll); bar.addWidget(clear_btn); bar.addStretch()
+        layout.addLayout(bar)
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True); self.log_view.setMaximumBlockCount(2000)
+        self.log_view.setStyleSheet("QPlainTextEdit { font-family: 'DejaVu Sans Mono', monospace; font-size: 15px; background: #0b0e14; border: 1px solid #232c3f; border-radius: 8px; }")
+        layout.addWidget(self.log_view)
+        dock.setWidget(panel); dock.setMinimumHeight(180)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
+        self.log("程序启动", "info")
+
+    def log(self, msg: str, level: str = "info"):
+        """向消息中心追加一条带时间戳的日志（仅主线程调用，经信号转发）。"""
+        if not hasattr(self, "log_view"): return
+        from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
+        colors = {"info": "#b9c2d4", "success": "#6fcf8a", "error": "#ff7a7a", "warn": "#e8a13a"}
+        cursor = self.log_view.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertBlock()
+        fmt = QTextCharFormat(); fmt.setForeground(QColor(colors.get(level, "#b9c2d4")))
+        cursor.setCharFormat(fmt)
+        cursor.insertText(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+        if self._log_autoscroll.isChecked():
+            self.log_view.verticalScrollBar().setValue(self.log_view.verticalScrollBar().maximum())
 
     def _apply_style(self):
         self.setStyleSheet("""
@@ -547,13 +580,17 @@ class MainWindow(QMainWindow):
     def do_scan(self):
         wkr = ScanWorker(self.settings, self.db)
         if not self._launch(wkr, "扫描"): return
-        self._busy(True, "正在扫描…")
+        self._busy(True, "正在扫描…"); self.log("开始扫描媒体库…", "info")
         self.worker = wkr
-        wkr.progress.connect(lambda n, p: self.statusBar().showMessage(f"已扫描 {n} 个文件… {Path(p).name[:50]}"))
+        def _scan_prog(n, p):
+            self.statusBar().showMessage(f"已扫描 {n} 个文件… {Path(p).name[:50]}")
+            if n == 0 or n % 50 == 0: self.log(f"扫描进度: {n} 个文件… {Path(p).name[:50]}", "info")
+        wkr.progress.connect(_scan_prog)
         wkr.finished.connect(self._on_scanned)
 
     def _on_scanned(self, items):
         self.items = items; self._busy(False); self._rebuild_tree()
+        self.log(f"扫描完成：{len(items)} 个媒体文件", "success")
         self.statusBar().showMessage(f"扫描完成：{len(items)} 个媒体文件")
         if self.settings.get("auto_posters", True):
             # 只自动补从未尝试过的条目（enriched_at 未设置）：已尝试但没拿到海报/中文名的不再重复跑
@@ -564,10 +601,15 @@ class MainWindow(QMainWindow):
     def _start_enrich(self, sel: list, msg: str):
         wkr = EnrichWorker(self.settings, self.db, sel)
         if not self._launch(wkr, "补全元数据"): return
-        self._busy(True, msg)
-        wkr.progress.connect(lambda m: self.statusBar().showMessage(m))
-        wkr.finished.connect(lambda n: (self._busy(False), self._rebuild_tree(), self._on_select(),
-                                                self.statusBar().showMessage(f"元数据补全完成：{n} 项")))
+        self._busy(True, msg); self.log(f"开始补全元数据：{len(sel)} 项", "info")
+        def _enrich_prog(m):
+            self.statusBar().showMessage(m); self.log(m, "info")
+        wkr.progress.connect(_enrich_prog)
+        def _enrich_done(n):
+            self._busy(False); self._rebuild_tree(); self._on_select()
+            self.log(f"元数据补全完成：{n} 项", "success")
+            self.statusBar().showMessage(f"元数据补全完成：{n} 项")
+        wkr.finished.connect(_enrich_done)
 
     def do_enrich(self):
         sel = self._selected_items() or [i for i in self.items if not i.imdb_rating and not i.rt_score and not i.poster]
@@ -579,10 +621,18 @@ class MainWindow(QMainWindow):
         if not sel: QMessageBox.information(self, "下载字幕", "请先在树中选择媒体（可多选、含分组）"); return
         wkr = SubtitleWorker(self.settings, sel)
         if not self._launch(wkr, "下载字幕"): return
-        self._busy(True, "正在下载字幕…")
-        wkr.progress.connect(lambda m: self.statusBar().showMessage(m))
-        wkr.finished.connect(lambda a, b: (self._busy(False), self._rebuild_tree(), self._on_select(),
-                                                   self.statusBar().showMessage(f"字幕任务完成：处理 {a} 项")))
+        self._busy(True, "正在下载字幕…"); self.log(f"开始下载字幕：{len(sel)} 项", "info")
+        def _sub_prog(m):
+            self.statusBar().showMessage(m)
+            # 成功/失败着色：含「成功/已下载/✓」绿，含「失败/未找到/✗」红
+            level = "success" if any(k in m for k in ("成功", "已下载", "✓", "已保存")) else ("error" if any(k in m for k in ("失败", "未找到", "✗", "找不到")) else "info")
+            self.log(m, level)
+        wkr.progress.connect(_sub_prog)
+        def _sub_done(a, b):
+            self._busy(False); self._rebuild_tree(); self._on_select()
+            self.log(f"字幕任务完成：处理 {a} 项", "success")
+            self.statusBar().showMessage(f"字幕任务完成：处理 {a} 项")
+        wkr.finished.connect(_sub_done)
 
     def do_delete(self):
         sel = self._selected_items()
@@ -606,7 +656,9 @@ class MainWindow(QMainWindow):
                     except OSError: pass
             except Exception as e: QMessageBox.warning(self, "删除失败", f"{src}\n{e}")
         self.items = [i for i in self.items if i not in sel]
-        self._rebuild_tree(); self.statusBar().showMessage(f"已移入回收站 {moved} 个文件 → {dest}")
+        self._rebuild_tree()
+        self.log(f"已移入回收站 {moved} 个文件 → {dest}", "warn")
+        self.statusBar().showMessage(f"已移入回收站 {moved} 个文件 → {dest}")
 
     def do_settings(self):
         dlg = SettingsDialog(self, self.settings)
