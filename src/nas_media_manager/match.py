@@ -55,11 +55,11 @@ def extract_signature(item: MediaItem) -> Signature:
     sig = Signature(year=item.year, season=item.season, episode=item.episode)
     sig.sources = _match_all(SOURCE_PATTERNS, name)
     sig.resolutions = _match_all(RES_PATTERNS, name)
-    # ffprobe 分辨率优先于文件名
+    # ffprobe 分辨率优先于文件名（按宽度判级：2.39:1 宽银幕 1920×804 属 1080p）
     if item.resolution:
         try:
-            h = int(item.resolution.split("×")[1])
-            sig.resolutions = {"2160p" if h >= 2160 else "1080p" if h >= 1080 else "720p" if h >= 720 else "480p"}
+            w, h = (int(x) for x in item.resolution.split("×"))
+            sig.resolutions = {"2160p" if w >= 3840 or h >= 2160 else "1080p" if w >= 1920 or h >= 1080 else "720p" if w >= 1280 or h >= 720 else "480p"}
         except Exception: pass
     sig.codecs = _match_all(CODEC_PATTERNS, name)
     if item.video_codec:

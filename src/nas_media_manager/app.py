@@ -99,10 +99,10 @@ def build_tags(it: MediaItem) -> list[str]:
     tags: list[str] = []
     def add(t): 
         if t and t not in tags: tags.append(t)
-    # 分辨率
+    # 分辨率：按宽度判级（2.39:1 宽银幕 1920×804 / 3840×1608 属 1080p / 4K 级），高度兜底
     try:
-        h = int((it.resolution or "").split("×")[1])
-        add("4K" if h >= 2160 else "1080p" if h >= 1080 else "720p" if h >= 720 else f"{h}p")
+        w, h = (int(x) for x in (it.resolution or "").split("×"))
+        add("4K" if w >= 3840 or h >= 2160 else "1080p" if w >= 1920 or h >= 1080 else "720p" if w >= 1280 or h >= 720 else f"{h}p")
     except Exception:
         import re as _re
         m = _re.search(r"\b(2160p|1080p|720p|480p|4k|uhd)\b", it.path, _re.I)
