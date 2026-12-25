@@ -66,12 +66,13 @@ CN_NUM = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十', 
 _COOKIE_LOCK = threading.Lock()
 _INIT_LOCK = threading.Lock()
 _REQUEST_LOCK = threading.Lock()  # 全局：同时只允许一条 zimuku 请求链（搜索/下载/验证码），避免多线程并发打爆站点
-# 熔断：一次逻辑请求（含重试）失败即认为 zimuku 不可达，暂停一段冷却时间（60s 起指数退避，封顶 600s）直接跳过，
-# 避免 1292 项批量任务里每项都等 30s 超时
+# 熔断：zimuku 只是慢不是封 IP——先耐心等 120 秒，失败重试一次；两次都失败则彻底放弃 24 小时
+# （期间所有请求立即跳过，自动改用其他源，不再反复等超时）
 _BREAKER_LOCK = threading.Lock()
-_BREAKER = {"down_until": 0.0, "fails": 0, "cooldown": 60.0}
+_BREAKER = {"down_until": 0.0, "fails": 0}
 _BREAKER_THRESHOLD = 1
-_BREAKER_COOLDOWN_MAX = 600.0
+_BREAKER_COOLDOWN = 86400.0  # 24 小时
+REQUEST_TIMEOUT = 120  # 连接/读取超时（秒），站点响应慢
 
 def _breaker_open() -> bool:
     with _BREAKER_LOCK:
@@ -136,34 +137,32 @@ class ZimukuClient:
         with _REQUEST_LOCK:
             if _breaker_open(): return {}, None
             last_exc = None
-            for attempt in range(2):  # 连接超时退避重试一次
+            for attempt in range(2):  # 第一次失败再试一次（站点慢，不是封 IP）
                 try:
-                    r = self.s.get(url, timeout=(10, 30), **kwargs)
+                    r = self.s.get(url, timeout=REQUEST_TIMEOUT, **kwargs)
                     if self._is_challenge(r.content) and self._verify(url, r):
-                        r = self.s.get(url, timeout=(10, 30), **kwargs)
+                        r = self.s.get(url, timeout=REQUEST_TIMEOUT, **kwargs)
                     with _BREAKER_LOCK:
-                        _BREAKER["fails"] = 0; _BREAKER["down_until"] = 0.0; _BREAKER["cooldown"] = 60.0
+                        _BREAKER["fails"] = 0; _BREAKER["down_until"] = 0.0
                     return r.headers, r.content
                 except Exception as e:
                     last_exc = e
                     if attempt == 0:
-                        time.sleep(2); continue
+                        time.sleep(5); continue
             with _BREAKER_LOCK:
                 _BREAKER["fails"] += 1
                 if _BREAKER["fails"] >= _BREAKER_THRESHOLD:
-                    cd = _BREAKER["cooldown"]
-                    _BREAKER["down_until"] = time.monotonic() + cd
-                    _BREAKER["cooldown"] = min(cd * 2, _BREAKER_COOLDOWN_MAX)
+                    _BREAKER["down_until"] = time.monotonic() + _BREAKER_COOLDOWN
             if not self._breaker_logged:
                 self._breaker_logged = True
-                self.log(f"zimuku: 连接失败（{type(last_exc).__name__}），暂停使用 zimuku 一段时间（60s 起指数退避），自动改用其他源")
+                self.log(f"zimuku: 连接失败（{type(last_exc).__name__}，重试一次仍失败），彻底放弃 zimuku 24 小时，自动改用其他源")
             self.log(f"zimuku: 请求失败 {url}: {last_exc}")
             return {}, None
 
     def _verify(self, url: str, first: requests.Response | None = None) -> bool:
         for attempt in range(self.verify_max_try):
             try:
-                resp = first if (attempt == 0 and first is not None) else self.s.get(url, timeout=30)
+                resp = first if (attempt == 0 and first is not None) else self.s.get(url, timeout=REQUEST_TIMEOUT)
                 if not self._is_challenge(resp.content):
                     self._save_cookies(); return True
                 soup = BeautifulSoup(resp.content, "html.parser")
@@ -182,8 +181,8 @@ class ZimukuClient:
                 parsed = urllib.parse.urlsplit(url)
                 verify_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/",
                     f"security_verify_data={verify_data}&security_verify_img={_to_hex(code)}", ""))
-                self.s.get(verify_url, timeout=30, headers={"Referer": url})
-                confirmed = self.s.get(url, timeout=30)
+                self.s.get(verify_url, timeout=REQUEST_TIMEOUT, headers={"Referer": url})
+                confirmed = self.s.get(url, timeout=REQUEST_TIMEOUT)
                 if not self._is_challenge(confirmed.content):
                     self._save_cookies(); return True
                 self.log("zimuku: 验证码被拒，重试"); first = None
