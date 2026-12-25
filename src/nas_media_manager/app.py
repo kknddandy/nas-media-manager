@@ -284,11 +284,16 @@ class AllSubtitlesWorker(QThread):
         except (TypeError, ValueError): return 8099
     def run(self):
         from nas_media_manager.scanner import find_external_subs
+        from nas_media_manager.zimuku import _breaker_open
         dl = self._make_dl(self.progress.emit)
         ok = 0; done = 0
         try:
             for it in self.items:
                 if self.cancelled: break
+                if _breaker_open() and not self.settings.get("assrt_token"):
+                    # 源已熔断且无备源：不再逐项空跑，立即停止（done < 总数，汇总如实反映）
+                    self.progress.emit("zimuku 不可达（已熔断 24 小时），停止剩余条目；配置 assrt token 后可继续")
+                    break
                 done += 1
                 try:
                     res = dl.download_for(it)
