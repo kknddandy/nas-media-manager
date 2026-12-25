@@ -218,14 +218,17 @@ class EnrichWorker(QThread):
     def run(self):
         en = MetadataEnricher(self.settings.get("tmdb_api_key", ""), self.settings.get("omdb_api_key", ""), log=self.progress.emit)
         done = 0
-        for idx, it in enumerate(self.items, 1):
-            if self.cancelled: break
-            self.progress.emit(f"补全元数据 {idx}/{len(self.items)}: {Path(it.path).name[:50]}")
-            try: en.enrich(it)
-            except Exception: traceback.print_exc()
-            try: self.db.put_enriched(it)  # 每条完成即落盘（含失败标记 enriched_at，下次不再自动重补）
-            except Exception: traceback.print_exc()
-            done += 1
+        try:
+            for idx, it in enumerate(self.items, 1):
+                if self.cancelled: break
+                self.progress.emit(f"补全元数据 {idx}/{len(self.items)}: {Path(it.path).name[:50]}")
+                try: en.enrich(it)
+                except Exception: traceback.print_exc()
+                try: self.db.put_enriched(it)  # 每条完成即落盘（含失败标记 enriched_at，下次不再自动重补）
+                except Exception: traceback.print_exc()
+                done += 1
+        finally:
+            en.close()  # 注销共享 zimuku 单例的日志 sink
         self.finished.emit(done)
 
 class SubtitleWorker(QThread):
@@ -245,17 +248,20 @@ class SubtitleWorker(QThread):
                                 ai_model=self.settings.get("ai_model") or "muse-glimmer-1.5-30b",
                                 subtitle_languages=self.settings.get("subtitle_languages"))
         ok = 0
-        for it in self.items:
-            if self.cancelled: break
-            self.progress.emit(f"字幕: {Path(it.path).name[:60]}")
-            try:
-                res = dl.download_for(it)
-                self.progress.emit(f"  → {res}")
-                if os.path.exists(res):  # 已保存（解压后 .srt/.ass）→ 刷新字幕探测，列表立刻更新
-                    try: it.external_subs = find_external_subs(Path(it.path))
-                    except Exception: pass
-                ok += 1
-            except Exception as e: self.progress.emit(f"  ✗ {e}")
+        try:
+            for it in self.items:
+                if self.cancelled: break
+                self.progress.emit(f"字幕: {Path(it.path).name[:60]}")
+                try:
+                    res = dl.download_for(it)
+                    self.progress.emit(f"  → {res}")
+                    if os.path.exists(res):  # 已保存（解压后 .srt/.ass）→ 刷新字幕探测，列表立刻更新
+                        try: it.external_subs = find_external_subs(Path(it.path))
+                        except Exception: pass
+                    ok += 1
+                except Exception as e: self.progress.emit(f"  ✗ {e}")
+        finally:
+            dl.close()  # 注销共享 zimuku 单例的日志 sink
         self.finished.emit(len(self.items), ok)
 
 class AllSubtitlesWorker(QThread):
@@ -280,18 +286,21 @@ class AllSubtitlesWorker(QThread):
         from nas_media_manager.scanner import find_external_subs
         dl = self._make_dl(self.progress.emit)
         ok = 0; done = 0
-        for it in self.items:
-            if self.cancelled: break
-            done += 1
-            try:
-                res = dl.download_for(it)
-                if os.path.exists(res):  # 已保存（解压后 .srt/.ass）→ 刷新字幕探测
-                    try: it.external_subs = find_external_subs(Path(it.path))
-                    except Exception: pass
-                if res and os.path.exists(res): ok += 1
-                self.progress.emit(f"[{done}/{len(self.items)}] {Path(it.path).name[:50]} → {res}")
-            except Exception as e:
-                self.progress.emit(f"[{done}/{len(self.items)}] {Path(it.path).name[:50]} → ✗ {e}")
+        try:
+            for it in self.items:
+                if self.cancelled: break
+                done += 1
+                try:
+                    res = dl.download_for(it)
+                    if os.path.exists(res):  # 已保存（解压后 .srt/.ass）→ 刷新字幕探测
+                        try: it.external_subs = find_external_subs(Path(it.path))
+                        except Exception: pass
+                    if res and os.path.exists(res): ok += 1
+                    self.progress.emit(f"[{done}/{len(self.items)}] {Path(it.path).name[:50]} → {res}")
+                except Exception as e:
+                    self.progress.emit(f"[{done}/{len(self.items)}] {Path(it.path).name[:50]} → ✗ {e}")
+        finally:
+            dl.close()  # 注销共享 zimuku 单例的日志 sink
         self.finished.emit(done, ok)
 
 # ---------- 设置对话框 ----------

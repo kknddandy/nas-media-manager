@@ -10,7 +10,7 @@ from .assrt import AssrtClient
 from .match import candidate_match_score, extract_signature
 from .scanner import MediaItem
 from .verify import verify_and_adjust
-from .zimuku import ZimukuClient
+from .zimuku import ZimukuClient, get_shared_client, register_log, unregister_log
 
 DUAL_RE = re.compile(r"(简体|繁体|中英|双语|chs?\s*[+&、]\s*eng?|eng?\s*[+&、]\s*chs?|chinese\s*&\s*english|dual)", re.I)
 _VERIFY_SEM = threading.BoundedSemaphore(1)  # ffmpeg silencedetect 串行，避免全片扫描并发打满 CPU 冻 UI
@@ -66,8 +66,12 @@ class SubtitleDownloader:
         self.log = log
         self.verify_enabled, self.auto_shift = verify, auto_shift
         self.prefs = set(subtitle_languages) if subtitle_languages else {"zh", "dual"}
-        self.zimuku = ZimukuClient(cookie_file=zimuku_cookie_file or os.path.expanduser("~/.cache/nas-media-manager/zimuku_cookies.txt"), log=log, ai_fallback=ai_fallback, ai_port=ai_port, ai_model=ai_model)
+        register_log(log)  # 共享单例的日志经 sink 分发，worker 结束时 close() 注销
+        self.zimuku = get_shared_client(cookie_file=zimuku_cookie_file or os.path.expanduser("~/.cache/nas-media-manager/zimuku_cookies.txt"), ai_fallback=ai_fallback, ai_port=ai_port, ai_model=ai_model)
         self.assrt = AssrtClient(assrt_token, log=log)
+
+    def close(self):
+        unregister_log(self.log)
 
     def _dest_name(self, video: Path, cand: dict) -> Path:
         score, _ = candidate_score(cand)

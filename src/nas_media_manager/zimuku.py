@@ -64,6 +64,7 @@ def _to_hex(s: str) -> str: return "".join("%02x" % ord(c) for c in s)
 CN_NUM = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二', '十三', '十四', '十五']
 
 _COOKIE_LOCK = threading.Lock()
+_INIT_LOCK = threading.Lock()
 _REQUEST_LOCK = threading.Lock()  # 全局：同时只允许一条 zimuku 请求链（搜索/下载/验证码），避免多线程并发打爆站点
 # 熔断：一次逻辑请求（含重试）失败即认为 zimuku 不可达，暂停一段冷却时间（60s 起指数退避，封顶 600s）直接跳过，
 # 避免 1292 项批量任务里每项都等 30s 超时
@@ -116,12 +117,14 @@ class ZimukuClient:
         except Exception as e: self.log(f"zimuku: 保存 cookie 失败: {e}")
 
     def _init_site(self):
-        if self._inited: return
-        init = f"{self.base}/?security_verify_data=313932302c31303830"
-        for _ in range(2):
-            _, body = self._get(init)
-            if body is not None and not self._is_challenge(body): break
-        self._inited = True
+        # 共享单例时多个 worker 并发首次握手只做一次；_get 内部再取 _REQUEST_LOCK
+        with _INIT_LOCK:
+            if self._inited: return
+            init = f"{self.base}/?security_verify_data=313932302c31303830"
+            for _ in range(2):
+                _, body = self._get(init)
+                if body is not None and not self._is_challenge(body): break
+            self._inited = True
 
     @staticmethod
     def _is_challenge(content: bytes | None) -> bool:
@@ -252,9 +255,9 @@ class ZimukuClient:
             if s_e in tr.a.text.upper() or s_e_cn in tr.a.text: hits.append(c)
         return hits or all_c
 
-    def _search_query(self, query: str) -> list[dict]:
+    def _search_query(self, query: str, item: MediaItem) -> list[dict]:
         _, data = self._get(f"{self.base}/search?q={urllib.parse.quote(query)}")
-        return self.parse_first_page(data, self._last_item) if data else []
+        return self.parse_first_page(data, item) if data else []  # item 显式传入，避免共享单例 _last_item 竞态
 
     def _queries(self, item: MediaItem, sig) -> list[str]:
         title = (item.show_name or item.title_en or "") if item.kind == "episode" else (item.title_en or item.show_name or "")
@@ -282,12 +285,11 @@ class ZimukuClient:
         from .match import extract_signature
         if _breaker_open(): return []
         self._init_site()
-        self._last_item = item
         sig = extract_signature(item)
         queries = self._queries(item, sig)
         seen, out = set(), []
         for q in queries:
-            for cand in self._search_query(q):
+            for cand in self._search_query(q, item):
                 if cand["id"] in seen: continue
                 seen.add(cand["id"]); out.append(cand)
             # 剧集首查询已命中精确集时不必再翻季页面（_search_query 已按 SxxExx 过滤）
@@ -300,7 +302,7 @@ class ZimukuClient:
             from .ai_query import suggest_queries
             for q in suggest_queries(item, base_url=f"http://127.0.0.1:{self.ai_port}", model=self.ai_model, log=self.log):
                 if q not in queries:
-                    hits = self._search_query(q)
+                    hits = self._search_query(q, item)
                     if hits: return hits
         if item.kind != "episode": return []
         # 未命中：逐个查询结果页找季条目，翻季页面找精确集
@@ -348,3 +350,40 @@ class ZimukuClient:
                     last_err = f"{filename} 仅 {len(payload or b'')} 字节"
             except Exception as e: last_err = str(e)
         raise ValueError(f"所有下载链接失败: {last_err}")
+
+# ---- 进程级共享单例 ----
+# 补全（中文名投票）与字幕下载共用一个 Session/cookie/验证码状态，避免重复握手；
+# 所有请求仍由 _REQUEST_LOCK 串行化。日志经 sink 注册表分发：worker 构造时注册
+# progress.emit，结束时注销，无 sink 时回退 print。
+_SHARED_LOCK = threading.Lock()
+_SHARED_CLIENT: ZimukuClient | None = None
+_LOG_SINKS_LOCK = threading.Lock()
+_LOG_SINKS: set = set()
+
+def register_log(log) -> None:
+    if log is not None:
+        with _LOG_SINKS_LOCK: _LOG_SINKS.add(log)
+
+def unregister_log(log) -> None:
+    with _LOG_SINKS_LOCK: _LOG_SINKS.discard(log)
+
+def _dispatch_log(msg: str) -> None:
+    with _LOG_SINKS_LOCK: sinks = list(_LOG_SINKS)
+    if not sinks:
+        print(msg); return
+    for s in sinks:
+        try: s(msg)
+        except Exception: pass
+
+def get_shared_client(cookie_file=None, ai_fallback: bool = True, ai_port: int = 8099,
+                      ai_model: str = "muse-glimmer-1.5-30b") -> ZimukuClient:
+    global _SHARED_CLIENT
+    with _SHARED_LOCK:
+        if _SHARED_CLIENT is None:
+            _SHARED_CLIENT = ZimukuClient(cookie_file=cookie_file, log=_dispatch_log,
+                                          ai_fallback=ai_fallback, ai_port=ai_port, ai_model=ai_model)
+        else:  # 后续调用刷新 AI 配置，cookie/session 不重建
+            _SHARED_CLIENT.ai_fallback = ai_fallback
+            _SHARED_CLIENT.ai_port = ai_port
+            _SHARED_CLIENT.ai_model = ai_model
+        return _SHARED_CLIENT

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import requests
 from .rottentomatoes import RottenTomatoesClient
+from .zimuku import get_shared_client, register_log, unregister_log
 from .scanner import MediaItem
 
 TMDB_BASE = "https://api.themoviedb.org/3"
@@ -21,6 +22,11 @@ class MetadataEnricher:
         self.session = requests.Session()
         self.session.headers["User-Agent"] = "NASMediaManager/0.1"
         self.rt = RottenTomatoesClient(log=log)
+        self.log = log
+        register_log(log)  # 共享 zimuku 单例的日志经 sink 分发
+
+    def close(self):
+        unregister_log(self.log)
 
     @property
     def available(self) -> bool: return True  # RT 免 Key 始终可用
@@ -36,10 +42,9 @@ class MetadataEnricher:
         ck = (query, item.year, item.kind)
         if ck in self._zh_cache: return self._zh_cache[ck]
         import re as _re
-        from .zimuku import ZimukuClient
         name = None
         try:
-            cands = ZimukuClient(log=lambda m: None).search(item)
+            cands = get_shared_client().search(item)
             votes: dict[str, int] = {}
             def vote(run: str):
                 # 噪音词截断：取第一个噪音词之前的部分（「黑客帝国四部曲双语特效字幕」→「黑客帝国」）
