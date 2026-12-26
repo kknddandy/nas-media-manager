@@ -2,8 +2,10 @@
 
 方法（无 ASR 依赖）：
 1. 解析 SRT/ASS 的时间轴：条数、首条/末条位置、密度、语言内容。
-2. 用 ffmpeg `silencedetect` 测出音频的语音区间（非静默段）。
-3. 计算字幕区间与语音区间的重叠率（coverage），并在 -90s..+90s 内搜索
+2. 采样验证：取影片中部 3 个窗口（20%/50%/80%，各 120s），逐窗用 ffmpeg
+   `-ss` 截取后跑 `silencedetect` 测语音区间（不必解码整片，2 小时片约 96s→数秒）。
+   采样窗口都检测不到语音时回退整片扫描。
+3. 计算窗口内字幕区间与语音区间的重叠率（coverage），并在 -90s..+90s 内搜索
    使重叠率最大的偏移。偏移接近 0 且重叠率达标 → 同步；偏移大且置信度高
    （best-baseline ≥ 0.12 且 best ≥ 0.5）→ 可自动校准（改写时间轴后复查结构）。
 """
@@ -59,34 +61,76 @@ def parse_cues(path: str | Path) -> list[Cue]:
                 cues.append(Cue(_hms(*g[0:4]), _hms(*g[4:8]), line.split(",", 9)[-1] if line.count(",") >= 9 else ""))
     return sorted(cues, key=lambda c: c.start)
 
-def speech_intervals(video: str | Path, noise_db: int = -40, min_silence: float = 0.5, timeout: int = 600) -> list[tuple[float, float]]:
-    """ffmpeg silencedetect → 语音区间（静默段的补集）。失败返回 []。"""
+def _run_silencedetect(video: str | Path, start: float | None = None, length: float | None = None,
+                       noise_db: int = -40, min_silence: float = 0.5, timeout: int = 180) -> list[list]:
+    """跑 silencedetect，返回静默段 [(start, end|None)]，时间相对片段起点。失败返回 []。"""
+    cmd = ["ffmpeg", "-hide_banner"]
+    if start is not None:  # 输入端 seek：只解码该窗口，不必从头解码整片
+        cmd += ["-ss", f"{start:.2f}"]
+        if length is not None: cmd += ["-t", f"{length:.2f}"]
+    cmd += ["-i", str(video), "-vn", "-af", f"silencedetect=noise={noise_db}dB:d={min_silence}", "-f", "null", "-"]
     try:
-        r = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-i", str(video),
-             "-af", f"silencedetect=noise={noise_db}dB:d={min_silence}", "-f", "null", "-"],
-            capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except Exception:
         return []
     silences = []
-    for m in re.finditer(r"silence_start:\s*([\d.]+)", r.stderr):
-        silences.append([float(m.group(1)), None])
-    for m in re.finditer(r"silence_end:\s*([\d.]+)", r.stderr):
-        if silences and silences[-1][1] is None: silences[-1][1] = float(m.group(1))
-    # 需要总时长：用最后一个 silence_end 之外的 ffprobe 兜底
-    if not silences: return [(0.0, float("inf"))]
-    intervals, cursor = [], 0.0
+    for m in re.finditer(r"silence_(start|end):\s*([\d.]+)", r.stderr):
+        t = float(m.group(2))
+        if m.group(1) == "start":
+            silences.append([t, None])
+        elif silences and silences[-1][1] is None:
+            silences[-1][1] = t  # 与最近一个未配对的 start 配对
+    return silences
+
+def _complement(silences: list[list], lo: float, hi: float) -> list[tuple[float, float]]:
+    """静默段的补集（语音区间），限定在 [lo, hi] 内。"""
+    intervals, cursor = [], lo
     for start, end in silences:
         if start > cursor: intervals.append((cursor, start))
-        cursor = end if end is not None else start
-    intervals.append((cursor, float("inf")))
-    return intervals
+        cursor = end if end is not None else hi
+        if cursor >= hi: break
+    if cursor < hi: intervals.append((cursor, hi))
+    return [(a, b) for a, b in intervals if b > a]
 
-def _overlap(cues: list[Cue], speech: list[tuple[float, float]], shift: float) -> float:
-    """两指针线性扫描：字幕区间平移 shift 后与语音区间的重叠时长 / 字幕总时长。"""
+def speech_intervals(video: str | Path, noise_db: int = -40, min_silence: float = 0.5, timeout: int = 600) -> list[tuple[float, float]]:
+    """整片 ffmpeg silencedetect → 语音区间（静默段的补集）。失败返回 []。"""
+    silences = _run_silencedetect(video, noise_db=noise_db, min_silence=min_silence, timeout=timeout)
+    if not silences: return [(0.0, float("inf"))]
+    return _complement(silences, 0.0, float("inf"))
+
+def sample_windows(duration: float | None, n: int = 3, window: float = 120.0) -> list[tuple[float, float]]:
+    """影片中部 n 个采样窗口（20%/50%/80%），互不重叠；过短的片返回 []（走整片扫描）。"""
+    if not duration or duration <= 2 * window: return []
+    starts = []
+    for frac in (0.2, 0.5, 0.8)[:n]:
+        s = int(frac * duration)
+        if starts and s <= starts[-1] + window: continue
+        starts.append(min(s, int(duration - window)))
+    return [(s, min(s + window, int(duration))) for s in starts]
+
+def _probe_duration(video: str | Path) -> float | None:
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                            "-of", "csv=p=0", str(video)], capture_output=True, text=True, timeout=30)
+        return float(r.stdout.strip())
+    except Exception:
+        return None
+
+def sampled_speech(video: str | Path, duration: float | None = None, window: float = 120.0,
+                   n: int = 3) -> list[tuple[float, float, list[tuple[float, float]]]]:
+    """逐窗口采样语音区间，返回 [(win_start, win_end, [(a, b), ...]), ...]；无可用窗口返回 []。"""
+    dur = duration or _probe_duration(video)
+    out = []
+    for ws, we in sample_windows(dur, n=n, window=window):
+        silences = _run_silencedetect(video, start=ws, length=we - ws, timeout=180)
+        if not silences: continue  # 该窗口没测到静默（整窗说话/检测失败）→ 无区分度，跳过
+        speech = [(a + ws, b + ws) for a, b in _complement(silences, 0.0, we - ws)]
+        if speech: out.append((ws, we, speech))
+    return out
+
+def _overlap_seconds(cues: list[Cue], speech: list[tuple[float, float]], shift: float) -> float:
+    """两指针线性扫描：字幕区间平移 shift 后与语音区间的重叠时长（秒）。"""
     if not cues or not speech: return 0.0
-    total = sum(max(0.0, c.end - c.start) for c in cues)
-    if total <= 0: return 0.0
     hit, j = 0.0, 0
     for c in cues:
         a, b = c.start + shift, c.end + shift
@@ -94,7 +138,32 @@ def _overlap(cues: list[Cue], speech: list[tuple[float, float]], shift: float) -
         k = j
         while k < len(speech) and speech[k][0] < b:
             hit += max(0.0, min(b, speech[k][1]) - max(a, speech[k][0])); k += 1
-    return hit / total
+    return hit
+
+def _overlap(cues: list[Cue], speech: list[tuple[float, float]], shift: float) -> float:
+    """字幕区间平移 shift 后与语音区间的重叠时长 / 字幕总时长。"""
+    total = sum(max(0.0, c.end - c.start) for c in cues)
+    return _overlap_seconds(cues, speech, shift) / total if total > 0 else 0.0
+
+def _windows_score(windows: list[tuple[list[Cue], list[tuple[float, float]]]], shift: float) -> float:
+    """采样窗口合并重叠率：所有窗口重叠秒数 / 所有窗口字幕总时长。"""
+    hit = total = 0.0
+    for cues, speech in windows:
+        total += sum(max(0.0, c.end - c.start) for c in cues)
+        hit += _overlap_seconds(cues, speech, shift)
+    return hit / total if total > 0 else 0.0
+
+def best_offset_windows(windows: list[tuple[list[Cue], list[tuple[float, float]]]],
+                        max_shift: int = 90, step: float = 1.0) -> tuple[float, float, float]:
+    """采样窗口版偏移搜索，返回 (最佳偏移, 最佳重叠率, 偏移 0 的重叠率)。"""
+    base = _windows_score(windows, 0.0)
+    best_shift, best_cov = 0.0, base
+    s = -float(max_shift)
+    while s <= max_shift + 1e-9:
+        cov = _windows_score(windows, s)
+        if cov > best_cov: best_shift, best_cov = s, cov
+        s += step
+    return best_shift, best_cov, base
 
 def best_offset(cues: list[Cue], speech: list[tuple[float, float]], max_shift: int = 90, step: float = 1.0) -> tuple[float, float, float]:
     """返回 (最佳偏移, 最佳重叠率, 偏移 0 的重叠率)。"""
@@ -148,11 +217,32 @@ def verify_subtitle(video: str | Path, sub: str | Path, duration: float | None =
     if lang in ("dual", "chi", "cht") and cjk < 10: res.notes.append("声称为中文/双语，但正文几乎无汉字"); res.status = "warn"
     if lang == "eng" and not re.search(r"[A-Za-z]{3,}", joined): res.notes.append("声称为英文，但正文几乎无英文词"); res.status = "warn"
     if res.status != "warn": res.status = "pass"
-    speech = speech_intervals(video)
+    # 采样验证优先（中部 3 窗口）；无可用窗口回退整片扫描
+    windows = []
+    for ws, we, speech in sampled_speech(video, duration):
+        wcues = [c for c in cues if ws <= c.start < we]
+        if wcues and speech: windows.append((wcues, speech))
+    if windows:
+        res.baseline_coverage = min(1.0, _windows_score(windows, 0.0))
+        if res.baseline_coverage >= 0.9:
+            res.coverage, res.offset = res.baseline_coverage, 0.0
+            res.notes.append(f"采样 {len(windows)} 个窗口音频几乎无静默段，仅做结构检查")
+        else:
+            res.offset, res.coverage, _ = best_offset_windows(windows)
+            res.coverage = min(1.0, res.coverage)
+            if abs(res.offset) <= 2 and res.baseline_coverage >= 0.45:
+                res.notes.append(f"采样窗口语音对齐良好（重叠率 {res.baseline_coverage:.0%}）")
+            elif abs(res.offset) >= 3 and res.coverage - res.baseline_coverage >= 0.12 and res.coverage >= 0.5:
+                res.notes.append(f"采样窗口检测到偏移 {res.offset:+.0f}s（重叠率 {res.baseline_coverage:.0%}→{res.coverage:.0%}），可自动校准")
+                res.status = "warn"
+            else:
+                res.notes.append(f"采样窗口语音对齐一般（重叠率 {res.baseline_coverage:.0%}，最佳偏移 {res.offset:+.0f}s）")
+                res.status = "warn" if res.status == "pass" else res.status
+        return res
+    speech = speech_intervals(video)  # 回退：整片扫描
     if speech and speech != [(0.0, float("inf"))]:
         res.baseline_coverage = min(1.0, _overlap(cues, speech, 0.0))
         if res.baseline_coverage >= 0.9:
-            # 音频几乎无静默段（音乐/低阈值），偏移搜索无意义
             res.coverage, res.offset = res.baseline_coverage, 0.0
             res.notes.append("音频几乎无静默段，仅做结构检查")
         else:
